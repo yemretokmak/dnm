@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DNM Arazi 3B — DEM + Ortofoto Ölçüm</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header id="toolbar">
+    <div class="brand">DNM <span>Arazi 3B</span></div>
+
+    <div class="group">
+      <button id="btnOpenDem" title="DEM (GeoTIFF) aç">⛰ DEM Aç</button>
+      <button id="btnOpenOrtho" title="Ortofoto aç (GeoTIFF veya JPG/PNG + world dosyası)">🖼 Ortofoto Aç</button>
+      <button id="btnDemo" title="Sentetik demo verisi yükle">Demo</button>
+    </div>
+
+    <div class="group tools">
+      <button data-tool="nav" class="active" title="Gezin / Seç (V)">✋ Gezin</button>
+      <button data-tool="point" title="Nokta oku (P)">• Nokta</button>
+      <button data-tool="polyline" title="Çoklu çizgi çiz (L)">〰 Çizgi</button>
+      <button data-tool="polygon" title="Kapalı alan çiz (A)">⬠ Alan</button>
+    </div>
+
+    <div class="group">
+      <button id="btnFit" title="Tümünü göster (F)">⤢</button>
+      <button id="btnTop" title="Üstten bak (T)">⊤</button>
+      <label class="inline" title="Dikey abartı">Abartı
+        <input id="exag" type="range" min="0.5" max="5" step="0.1" value="1" />
+        <output id="exagVal">1.0×</output>
+      </label>
+      <select id="style" title="Arazi görünümü">
+        <option value="ortho">Ortofoto</option>
+        <option value="orthoLit">Ortofoto + gölge</option>
+        <option value="hypso">Yükseklik renkleri</option>
+        <option value="gray">Gri gölgeli</option>
+      </select>
+      <select id="detail" title="Ağ çözünürlüğü (görsel)">
+        <option value="512">Ağ: Düşük</option>
+        <option value="1024" selected>Ağ: Orta</option>
+        <option value="2048">Ağ: Yüksek</option>
+      </select>
+      <label class="inline"><input id="chkLabels" type="checkbox" checked /> Etiket</label>
+      <label class="inline"><input id="chkWire" type="checkbox" /> Tel kafes</label>
+    </div>
+
+    <div class="group">
+      <button id="btnImport" title="GeoJSON / CSV nokta içe aktar">⇩ İçe Aktar</button>
+      <div class="dropdown">
+        <button id="btnExport">⇧ Dışa Aktar ▾</button>
+        <div class="menu">
+          <button data-export="geojson">GeoJSON</button>
+          <button data-export="csv">CSV (koordinatlar)</button>
+          <button data-export="dxf">DXF (3B)</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <aside id="left" class="panel">
+      <section>
+        <h3>Katmanlar</h3>
+        <div id="layerInfo" class="muted">Veri yüklenmedi.</div>
+      </section>
+      <section class="grow">
+        <h3>Nesneler <span id="objCount" class="badge">0</span></h3>
+        <ul id="objList"></ul>
+      </section>
+    </aside>
+
+    <div id="viewport">
+      <canvas id="canvas3d"></canvas>
+      <div id="labels"></div>
+      <div id="compass" title="Kuzey"><div class="needle">N</div></div>
+      <div id="hint"></div>
+      <div id="welcome">
+        <h1>DEM + Ortofoto 3B Ölçüm</h1>
+        <p>GeoTIFF DEM'inizi ve ortofotonuzu buraya <b>sürükleyip bırakın</b> ya da üst menüden açın.</p>
+        <div class="row">
+          <button id="wOpenDem" class="primary">DEM Aç</button>
+          <button id="wDemo">Demo veriyle dene</button>
+        </div>
+        <p class="muted small">Desteklenen: GeoTIFF / COG (DEM, DSM, DTM), ortofoto GeoTIFF veya JPG/PNG + .jgw/.pgw/.tfw.<br />Tüm işlemler tarayıcınızda yapılır; dosyalar hiçbir yere yüklenmez.</p>
+      </div>
+      <div id="loading" hidden><div class="spinner"></div><span id="loadingText">Yükleniyor…</span></div>
+    </div>
+
+    <aside id="right" class="panel">
+      <section>
+        <h3>Özellikler</h3>
+        <div id="props" class="muted">Bir nesne seçin veya çizin.</div>
+      </section>
+    </aside>
+  </main>
+
+  <section id="profilePanel">
+    <canvas id="profileCanvas"></canvas>
+  </section>
+
+  <footer id="status">
+    <span id="stCoord">X: -   Y: -   Z: -</span>
+    <span id="stCrs"></span>
+    <span id="stTool"></span>
+  </footer>
+
+  <input id="fileDem" type="file" accept=".tif,.tiff" hidden />
+  <input id="fileOrtho" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png,.webp,.jgw,.pgw,.tfw,.wld" multiple hidden />
+  <input id="fileImport" type="file" accept=".geojson,.json,.csv,.txt" hidden />
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

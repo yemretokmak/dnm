@@ -1,0 +1,86 @@
+# DNM Arazi 3B
+
+DEM (sayısal yükseklik modeli) ile ortofotoyu birleştirip **3B olarak gösteren** ve üzerinde
+**ölçüm yapmanızı sağlayan** tarayıcı tabanlı bir uygulama. Tüm işlemler tarayıcıda yapılır;
+dosyalar hiçbir sunucuya yüklenmez.
+
+## Özellikler
+
+- **Veri**
+  - DEM / DSM / DTM: GeoTIFF ve Cloud-Optimized GeoTIFF (float32, int16 vb., NoData desteği,
+    LZW / Deflate / ZSTD / LERC sıkıştırma). 16 milyon hücreden büyük DEM'ler otomatik seyreltilir.
+  - Ortofoto: RGB(A) GeoTIFF (JPEG/YCbCr dahil, önizleme seviyeleri kullanılır) veya
+    JPG/PNG + world dosyası (`.jgw`, `.pgw`, `.tfw`, `.wld`). Georeferansı olmayan görüntü DEM kapsamına gerilir.
+  - Projeksiyonlu koordinat sistemleri (UTM, TM30, ITRF vb.) doğrudan; coğrafi (derece) veriler yaklaşık yerel metreye çevrilir.
+  - Dosyaları görünüme sürükle-bırak: DEM ve ortofoto otomatik ayırt edilir.
+- **3B görüntüleme**: dikey abartı, ortofoto / gölgeli ortofoto / yükseklik renkleri / gri gölge,
+  tel kafes, ağ çözünürlüğü, kuzey oku, üstten görünüm.
+- **Nokta okuma**: tıklanan yerin X, Y, Z değeri (tam çözünürlüklü DEM'den çift doğrusal enterpolasyon).
+- **Çoklu çizgi**: 2B uzunluk, 3B uzunluk, arazi yüzeyi boyunca uzunluk, ΔZ, ortalama/maksimum eğim,
+  toplam çıkış/iniş ve **boy kesit (profil) grafiği** (grafik üzerinde gezinince 3B'de konum gösterilir).
+- **Kapalı alan**: 2B alan, 3B yüzey alanı, çevre, min/ort/maks kot ve
+  **hacim (kazı / dolgu)** hesabı. Taban seçenekleri:
+  - Sınırdan üçgenlenmiş yüzey (stok yığını için)
+  - Sınırın en düşük / en yüksek / ortalama kotu
+  - Sabit kot (kazı çukuru, tesviye kotu için)
+- **Düzenleme**: seçili nesnenin köşelerini sürükleyerek taşıma, sağ tıkla köşe silme, ad / kod / renk.
+- **Dışa aktarma**: GeoJSON (ölçüm değerleriyle), CSV (ad;tip;kod;sıra;X;Y;Z), DXF R12 (3B polyline, katmanlı).
+- **İçe aktarma**: GeoJSON ve CSV/TXT nokta listesi (`ad,X,Y[,Z]` — Z yoksa DEM'den okunur).
+
+## Kurulum ve çalıştırma
+
+Node.js 18+ gerekir.
+
+```bash
+npm install
+npm run dev       # geliştirme sunucusu: http://localhost:5173
+npm run build     # dist/ klasörüne statik derleme
+npm run preview   # derlemeyi yerelde sunar
+```
+
+`dist/` klasörü herhangi bir statik sunucuda (IIS, nginx, GitHub Pages…) yayınlanabilir.
+
+## Kullanım
+
+| Kısayol | İşlem |
+|---|---|
+| `V` | Gezin / seç |
+| `P` | Nokta oku |
+| `L` | Çoklu çizgi |
+| `A` | Kapalı alan |
+| Tık | Köşe ekle |
+| Çift tık / `Enter` / sağ tık | Çizimi bitir |
+| `Backspace` / `Ctrl+Z` | Son köşeyi geri al |
+| `Esc` | Çizimi iptal et / araçtan çık / seçimi kaldır |
+| `Delete` | Seçili nesneyi sil |
+| `F` | Tümünü göster |
+| `T` | Üstten görünüm |
+
+Fare: sol sürükle döndür, sağ sürükle kaydır, tekerlek imlece doğru yakınlaştır,
+gezin modunda çift tık dönme merkezini o noktaya taşır.
+
+## Hesap yöntemleri
+
+- Yükseklikler her zaman **tam çözünürlüklü DEM**'den okunur; ekrandaki ağ yalnızca görsel amaçlıdır.
+- Fare ile seçim, ışının DEM yükseklik alanıyla kesişimi (ray-march + ikiye bölme) ile bulunur.
+- Alan ve hacim, poligon içindeki DEM hücreleri satır taramasıyla gezilerek hesaplanır
+  (hücre merkezi poligon içindeyse dahil). Yüzey alanı her hücrenin eğimiyle düzeltilir.
+- Doğrulama: 30 m yarıçaplı, 10 m yüksekliğinde koni için hesaplanan hacim 9.424,79 m³,
+  analitik değer 9.424,78 m³.
+
+## Yapı
+
+```
+src/raster.js    GeoTIFF / world dosyası okuma, KKS, DEM örnekleme, demo veri
+src/terrain.js   3B arazi ağı, ortofoto dokusu, ışın-arazi kesişimi
+src/measure.js   Uzunluk, alan, yüzey alanı, hacim, profil
+src/objects.js   Nokta / çizgi / alan nesneleri ve 3B görselleri
+src/profile.js   Profil grafiği
+src/io.js        GeoJSON, CSV, DXF dışa/içe aktarma
+src/main.js      Arayüz, araçlar, olaylar
+```
+
+## Bilinen sınırlar
+
+- DEM ve ortofoto aynı koordinat sisteminde olmalıdır (yeniden projeksiyon yapılmaz).
+- Çok büyük ortofotolar en fazla ~32 MP dokuya küçültülür (yakın planda ayrıntı kaybı olabilir).
