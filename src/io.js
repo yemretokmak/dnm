@@ -1,11 +1,22 @@
 // Dışa / içe aktarma: GeoJSON, CSV, DXF (R12, 3B)
-export function download(name, text, mime = 'text/plain') {
+// Claude artifact görüntüleyicisinde çalışıyorsa platformun indirme yeteneğini kullan
+let platformDownloads = null;
+try { window.claude?.use?.('downloads').then((d) => { platformDownloads = d; }).catch(() => {}); } catch { /* yok */ }
+const ALLOWED = /\.(json|csv|txt)$/i;
+
+export async function download(name, text, mime = 'text/plain') {
+  if (platformDownloads) {
+    const fname = ALLOWED.test(name) ? name : name.replace(/\.geojson$/i, '.json').replace(/\.dxf$/i, '.dxf.txt');
+    try { await platformDownloads.save({ filename: fname, data: text }); return 'saved'; }
+    catch (e) { return e?.code || 'error'; }
+  }
   const blob = new Blob([text], { type: mime });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  return 'saved';
 }
 
 export function toGeoJSON(features, crs) {

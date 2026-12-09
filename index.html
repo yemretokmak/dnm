@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DNM Arazi 3B — DEM + Ortofoto Ölçüm</title>
+  <meta name="claude:search" content="Tarayıcıda çalışan 3B arazi ölçüm aracı: DEM ve ortofoto GeoTIFF dosyalarını birleştirip üç boyutlu gösterir. Kullanıcı arazi üzerinde nokta okur, çoklu çizgi ve kapalı alan çizer; uzunluk, eğim, profil, alan ve kazı/dolgu hacmi hesaplar. Koyu temalı, araç çubuklu bir masaüstü CBS / fotogrametri yazılımına benzer." />
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
@@ -75,6 +76,14 @@
       <div id="labels"></div>
       <div id="compass" title="Kuzey"><div class="needle">N</div></div>
       <div id="hint"></div>
+      <div id="drawBar" hidden>
+        <button id="dbUndo">↶ Geri al</button>
+        <button id="dbFinish" class="primary">✓ Bitir</button>
+        <button id="dbCancel">✕ İptal</button>
+      </div>
+      <div id="toasts"></div>
+      <div id="dialog" hidden><div class="dlg"><p id="dialogText"></p>
+        <div class="row"><button id="dlgCancel">Hayır</button><button id="dlgOk" class="primary">Evet</button></div></div></div>
       <div id="welcome">
         <h1>DEM + Ortofoto 3B Ölçüm</h1>
         <p>GeoTIFF DEM'inizi ve ortofotonuzu buraya <b>sürükleyip bırakın</b> ya da üst menüden açın.</p>

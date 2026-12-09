@@ -145,3 +145,13 @@ body.has-profile #profilePanel { display: block; }
 .field[hidden] { display: none; }
 .field select { width: 100%; min-width: 0; }
 .panel table td { padding: 1px 4px; font-variant-numeric: tabular-nums; }
+#drawBar { position: absolute; left: 50%; bottom: 56px; transform: translateX(-50%); display: flex; gap: 6px; }
+#drawBar[hidden] { display: none; }
+#drawBar button { padding: 8px 14px; }
+#toasts { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; z-index: 40; }
+.toast { background: #23406a; border: 1px solid #2f8cff; padding: 8px 14px; border-radius: 6px; max-width: 520px; }
+.toast.error { background: #4a1f22; border-color: var(--danger); }
+#dialog { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5); display: grid; place-items: center; z-index: 50; }
+#dialog[hidden] { display: none; }
+#dialog .dlg { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; max-width: 420px; }
+#dialog .row { justify-content: flex-end; }

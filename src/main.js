@@ -93,10 +93,27 @@ function setLoading(text) {
   $('loading').hidden = !text;
   if (text) $('loadingText').textContent = text;
 }
+function toast(msg, kind = 'info') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  $('toasts').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'error' ? 7000 : 3500);
+}
+function confirmDialog(msg) {
+  return new Promise((resolve) => {
+    const d = $('dialog');
+    $('dialogText').textContent = msg;
+    d.hidden = false;
+    const done = (v) => { d.hidden = true; $('dlgOk').onclick = $('dlgCancel').onclick = null; resolve(v); };
+    $('dlgOk').onclick = () => done(true);
+    $('dlgCancel').onclick = () => done(false);
+  });
+}
 function showError(e) {
   console.error(e);
   setLoading(null);
-  alert('Hata: ' + (e?.message || e));
+  toast('Hata: ' + (e?.message || e), 'error');
 }
 
 async function loadDemFile(file) {
@@ -110,7 +127,7 @@ async function loadDemFile(file) {
 }
 
 async function loadOrthoFiles(files) {
-  if (!state.dem) { alert('Önce bir DEM yükleyin.'); return; }
+  if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
   try {
     setLoading('Ortofoto okunuyor…');
     const maxTex = Math.min(renderer.capabilities.maxTextureSize, 8192);
@@ -118,8 +135,9 @@ async function loadOrthoFiles(files) {
     if (!ortho.bounds) ortho.bounds = { ...state.dem.bounds }; // georef yoksa DEM kapsamına ger
     const b = state.dem.bounds, o = ortho.bounds;
     const overlap = Math.min(b.maxX, o.maxX) > Math.max(b.minX, o.minX) && Math.min(b.maxY, o.maxY) > Math.max(b.minY, o.minY);
-    if (!overlap && !confirm('Ortofoto ile DEM kapsamları çakışmıyor (farklı koordinat sistemi olabilir). Ortofoto DEM kapsamına gerilsin mi?')) {
-      setLoading(null); return;
+    if (!overlap) {
+      setLoading(null);
+      if (!(await confirmDialog('Ortofoto ile DEM kapsamları çakışmıyor (farklı koordinat sistemi olabilir). Ortofoto DEM kapsamına gerilsin mi?'))) return;
     }
     if (!overlap) ortho.bounds = { ...b };
     applyData(state.dem, ortho, false);
@@ -274,6 +292,7 @@ function finishDrawing() {
 }
 
 function updatePreview() {
+  $('drawBar').hidden = !state.drawing;
   disposeObject3D(previewObj);
   previewObj = null;
   const d = state.drawing, t = state.terrain;
@@ -661,17 +680,19 @@ $('detail').addEventListener('change', (e) => {
 $('chkLabels').addEventListener('change', (e) => { state.showLabels = e.target.checked; rebuildAll(); });
 $('chkWire').addEventListener('change', (e) => { if (state.terrain) state.terrain.wire.visible = e.target.checked; });
 
-document.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', () => {
-  if (!state.features.length || !state.dem) { alert('Dışa aktarılacak nesne yok.'); return; }
-  const crs = state.dem.crs, kind = b.dataset.export;
-  if (kind === 'geojson') io.download('olcumler.geojson', io.toGeoJSON(state.features, crs), 'application/geo+json');
-  if (kind === 'csv') io.download('koordinatlar.csv', io.toCSV(state.features, crs), 'text/csv');
-  if (kind === 'dxf') io.download('olcumler.dxf', io.toDXF(state.features, crs), 'application/dxf');
+document.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', async () => {
   document.activeElement?.blur();
+  if (!state.features.length || !state.dem) { toast('Dışa aktarılacak nesne yok.', 'error'); return; }
+  const crs = state.dem.crs, kind = b.dataset.export;
+  let r;
+  if (kind === 'geojson') r = await io.download('olcumler.geojson', io.toGeoJSON(state.features, crs), 'application/geo+json');
+  if (kind === 'csv') r = await io.download('koordinatlar.csv', io.toCSV(state.features, crs), 'text/csv');
+  if (kind === 'dxf') r = await io.download('olcumler.dxf', io.toDXF(state.features, crs), 'application/dxf');
+  if (r && r !== 'saved' && r !== 'declined') toast('Dosya kaydedilemedi: ' + r, 'error');
 }));
 
 async function importFile(file) {
-  if (!state.dem) { alert('Önce bir DEM yükleyin.'); return; }
+  if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
   try {
     const text = await file.text();
     const items = /\.(geo)?json$/i.test(file.name) ? io.parseGeoJSON(text) : io.parsePointsCSV(text);
@@ -688,7 +709,7 @@ async function importFile(file) {
       addFeature(f); last = f; n++;
     }
     if (last) select(last);
-    alert(`${n} nesne içe aktarıldı.`);
+    toast(`${n} nesne içe aktarıldı.`);
   } catch (e) { showError(e); }
 }
 
@@ -718,6 +739,10 @@ viewport.addEventListener('drop', async (e) => {
   if (orthos.length) await loadOrthoFiles(orthos);
   for (const f of imports) await importFile(f);
 });
+
+$('dbUndo').onclick = undoVertex;
+$('dbFinish').onclick = finishDrawing;
+$('dbCancel').onclick = cancelDrawing;
 
 setTool('nav');
 // Geliştirme/test için
