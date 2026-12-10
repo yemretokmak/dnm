@@ -70,6 +70,8 @@ export class Terrain {
     const n = gw * gh;
     const pos = new Float32Array(n * 3);
     const uv = new Float32Array(n * 2);
+    const uv1 = new Float32Array(n * 2); // DEM kapsamına göre (harita katmanları için)
+    const db = dem.bounds;
     const col = new Float32Array(n * 3);
     const ob = this.ortho?.bounds;
     const zr = dem.maxZ - dem.minZ || 1;
@@ -83,6 +85,8 @@ export class Terrain {
         pos[k * 3] = mx - this.ox;
         pos[k * 3 + 1] = hz - this.zBase;
         pos[k * 3 + 2] = -(my - this.oy);
+        uv1[k * 2] = (mx - db.minX) / (db.maxX - db.minX);
+        uv1[k * 2 + 1] = (db.maxY - my) / (db.maxY - db.minY);
         if (ob) {
           uv[k * 2] = (mx - ob.minX) / (ob.maxX - ob.minX);
           uv[k * 2 + 1] = (ob.maxY - my) / (ob.maxY - ob.minY);
@@ -91,6 +95,7 @@ export class Terrain {
         col.set(rgb, k * 3);
       }
     }
+    if (ob) this._wallUVs(uv);
     const idx = [];
     for (let r = 0; r < gh - 1; r++) {
       for (let c = 0; c < gw - 1; c++) {
@@ -103,6 +108,7 @@ export class Terrain {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geo.setIndex(n > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
     geo.computeVertexNormals();
@@ -120,13 +126,26 @@ export class Terrain {
       tex.needsUpdate = true;
       this.texture = tex;
     }
+    // Yakınlaştırmada görünen bölgenin özgün çözünürlüklü dokusu (ayrıntı katmanı)
+    this.detailUniforms = {
+      detailMap: { value: null },
+      detailRect: { value: new THREE.Vector4(0, 0, 0, 0) }, // ortofoto uv'sinde u0, v0, u1, v1
+      detailOn: { value: 0 },
+    };
     const common = { polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, side: THREE.DoubleSide };
     // Ortofoto kapsamı dışı ve saydam (NoData) pikseller nötr gri gösterilir
     const clipOrtho = (m) => {
       m.onBeforeCompile = (sh) => {
+        Object.assign(sh.uniforms, this.detailUniforms);
+        sh.fragmentShader = 'uniform sampler2D detailMap;\nuniform vec4 detailRect;\nuniform float detailOn;\n' + sh.fragmentShader;
         sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `
           #ifdef USE_MAP
             vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+            if ( detailOn > 0.5 && vMapUv.x >= detailRect.x && vMapUv.x <= detailRect.z && vMapUv.y >= detailRect.y && vMapUv.y <= detailRect.w ) {
+              vec2 duv = ( vMapUv - detailRect.xy ) / ( detailRect.zw - detailRect.xy );
+              vec4 dc = texture2D( detailMap, duv );
+              if ( dc.a >= 0.5 ) sampledDiffuseColor = dc;
+            }
             if ( vMapUv.x < 0.0 || vMapUv.x > 1.0 || vMapUv.y < 0.0 || vMapUv.y > 1.0 || sampledDiffuseColor.a < 0.5 )
               sampledDiffuseColor = vec4( 0.2, 0.22, 0.25, 1.0 );
             diffuseColor *= vec4( sampledDiffuseColor.rgb, 1.0 );
@@ -149,6 +168,70 @@ export class Terrain {
     );
     this.wire.visible = false;
     this.mesh.add(this.wire);
+  }
+
+  /**
+   * Dik duvar / ani yükselme düzeltmesi: ortofoto tepeden çekildiği için duvarın üst kenarı
+   * (çatı, şev üstü) görüntüde duvarın bulunduğu yerdedir. Duvar üçgenleri alt köşelerin
+   * zemin piksellerini yukarı doğru esnetmesin diye, dik bir yükselmenin dibindeki köşeler
+   * doku koordinatını yükselmenin tepesinden alır: doku yukarıdan aşağıya esner.
+   */
+  _wallUVs(uv) {
+    const dem = this.dem, { gw, gh, z, step } = this.grid;
+    const cell = step * dem.res;
+    const minRise = Math.max(0.3, cell * 1.2); // ~50°'den dik ve en az 30 cm
+    const src = uv.slice();
+    const nb = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
+    let changed = 0;
+    for (let r = 0; r < gh; r++) {
+      for (let c = 0; c < gw; c++) {
+        let k = r * gw + c, cr = r, cc = c;
+        if (z[k] !== z[k]) continue;
+        // En dik yukarı komşuyu, eğim dik olduğu sürece izle (çok basamaklı duvarlar)
+        let top = -1;
+        for (let hop = 0; hop < 6; hop++) {
+          let best = -1, bestRise = 0;
+          for (const [dc, dr] of nb) {
+            const c2 = cc + dc, r2 = cr + dr;
+            if (c2 < 0 || r2 < 0 || c2 >= gw || r2 >= gh) continue;
+            const k2 = r2 * gw + c2, z2 = z[k2];
+            if (z2 !== z2) continue;
+            const rise = (z2 - z[cr * gw + cc]) / (dc && dr ? Math.SQRT2 : 1);
+            if (rise > bestRise) { bestRise = rise; best = k2; }
+          }
+          if (best < 0 || bestRise < minRise) break;
+          top = best; cr = Math.floor(best / gw); cc = best % gw;
+        }
+        if (top >= 0) { uv[k * 2] = src[top * 2]; uv[k * 2 + 1] = src[top * 2 + 1]; changed++; }
+      }
+    }
+    this.wallVertices = changed;
+  }
+
+  // Ayrıntı dokusunu ayarla: d = { rgba, width, height, bounds } (model koordinatları) veya null
+  setDetail(d, renderer) {
+    const u = this.detailUniforms;
+    if (!u) return;
+    u.detailMap.value?.dispose();
+    u.detailMap.value = null;
+    u.detailOn.value = 0;
+    if (!d || !this.ortho) return;
+    const ob = this.ortho.bounds;
+    const tex = new THREE.DataTexture(d.rgba, d.width, d.height, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = renderer ? renderer.capabilities.getMaxAnisotropy() : 4;
+    tex.needsUpdate = true;
+    const W = ob.maxX - ob.minX, H = ob.maxY - ob.minY;
+    u.detailRect.value.set(
+      (d.bounds.minX - ob.minX) / W, (ob.maxY - d.bounds.maxY) / H,
+      (d.bounds.maxX - ob.minX) / W, (ob.maxY - d.bounds.minY) / H,
+    );
+    u.detailMap.value = tex;
+    u.detailOn.value = 1;
+    this.detail = d;
   }
 
   setStyle(mode, lit) {
@@ -228,10 +311,37 @@ export class Terrain {
     return null;
   }
 
+  // Arazi üzerine renkli raster katmanı (kazı/dolgu, eğim, kot haritası). rgba: DEM kapsamında, satır 0 = kuzey
+  setOverlay(rgba, width, height, opacity = 0.75) {
+    this.clearOverlay();
+    const tex = new THREE.DataTexture(rgba, width, height, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.channel = 1;
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    });
+    this.overlay = new THREE.Mesh(this.mesh.geometry, mat);
+    this.overlay.renderOrder = 2;
+    this.mesh.add(this.overlay);
+  }
+  clearOverlay() {
+    if (!this.overlay) return;
+    this.overlay.removeFromParent();
+    this.overlay.material.map.dispose();
+    this.overlay.material.dispose();
+    this.overlay = null;
+  }
+
   dispose() {
     this.mesh.geometry.dispose();
     this.wire.geometry.dispose();
     Object.values(this.materials).forEach((m) => m && m.dispose());
     this.texture?.dispose();
+    this.detailUniforms?.detailMap.value?.dispose();
+    this.clearOverlay();
   }
 }

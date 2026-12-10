@@ -2,7 +2,7 @@
 // Claude artifact görüntüleyicisinde çalışıyorsa platformun indirme yeteneğini kullan
 let platformDownloads = null;
 try { window.claude?.use?.('downloads').then((d) => { platformDownloads = d; }).catch(() => {}); } catch { /* yok */ }
-const ALLOWED = /\.(json|csv|txt)$/i;
+const ALLOWED = /\.(json|csv|txt|html)$/i;
 
 export async function download(name, text, mime = 'text/plain') {
   if (window.desktop) {
@@ -10,7 +10,7 @@ export async function download(name, text, mime = 'text/plain') {
     return saved ? 'saved' : 'declined';
   }
   if (platformDownloads) {
-    const fname = ALLOWED.test(name) ? name : name.replace(/\.geojson$/i, '.json').replace(/\.dxf$/i, '.dxf.txt');
+    const fname = ALLOWED.test(name) ? name : name.replace(/\.geojson$/i, '.json').replace(/\.dxf$/i, '.dxf.txt').replace(/\.xml$/i, '.xml.txt');
     try { await platformDownloads.save({ filename: fname, data: text }); return 'saved'; }
     catch (e) { return e?.code || 'error'; }
   }
@@ -108,4 +108,87 @@ export function parsePointsCSV(text) {
     out.push({ type: 'point', name, coords: [[x, y, z]] });
   }
   return out;
+}
+
+// ---------------------------------------------------------------- LandXML 1.2
+const xmlEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
+
+/**
+ * surfaces: [{ name, pts: [[x,y,z]] (model), faces: [[a,b,c]] }]
+ * points: Feature (point) listesi, lines: Feature (polyline/polygon) listesi
+ * LandXML koordinat sırası: Kuzey (Y) Doğu (X) Kot
+ */
+export function toLandXML({ surfaces = [], points = [], lines = [] }, crs, projectName = 'DNM Arazi 3B') {
+  const f3 = (v) => (crs.geographic ? v.toFixed(8) : v.toFixed(4));
+  const P = (x, y, z) => { const [wx, wy] = crs.toWorld(x, y); return `${f3(wy)} ${f3(wx)} ${(z === z && z != null ? z : 0).toFixed(4)}`; };
+  const now = new Date();
+  const out = [];
+  out.push('<?xml version="1.0" encoding="UTF-8"?>');
+  out.push(`<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2" date="${now.toISOString().slice(0, 10)}" time="${now.toTimeString().slice(0, 8)}">`);
+  out.push('  <Units><Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" temperatureUnit="celsius" pressureUnit="milliBars" angularUnit="decimal degrees" directionUnit="decimal degrees"/></Units>');
+  if (crs.epsg) out.push(`  <CoordinateSystem epsgCode="${crs.epsg}" name="EPSG:${crs.epsg}"/>`);
+  out.push(`  <Project name="${xmlEsc(projectName)}"/>`);
+  out.push('  <Application name="DNM Arazi 3B" manufacturer="DNM" version="1.0"/>');
+  if (points.length) {
+    out.push('  <CgPoints>');
+    points.forEach((f, k) => { const p = f.verts[0]; out.push(`    <CgPoint name="${xmlEsc(f.name || k + 1)}" code="${xmlEsc(f.code)}">${P(p.x, p.y, p.z)}</CgPoint>`); });
+    out.push('  </CgPoints>');
+  }
+  if (surfaces.length) {
+    out.push('  <Surfaces>');
+    for (const s of surfaces) {
+      out.push(`    <Surface name="${xmlEsc(s.name)}">`);
+      out.push('      <Definition surfType="TIN">');
+      out.push('        <Pnts>');
+      s.pts.forEach(([x, y, z], k) => out.push(`          <P id="${k + 1}">${P(x, y, z)}</P>`));
+      out.push('        </Pnts>');
+      out.push('        <Faces>');
+      for (const [a, b, c] of s.faces) out.push(`          <F>${a + 1} ${b + 1} ${c + 1}</F>`);
+      out.push('        </Faces>');
+      out.push('      </Definition>');
+      out.push('    </Surface>');
+    }
+    out.push('  </Surfaces>');
+  }
+  if (lines.length) {
+    out.push('  <PlanFeatures name="Cizimler">');
+    for (const f of lines) {
+      const pts = f.type === 'polygon' ? [...f.verts, f.verts[0]] : f.verts;
+      out.push(`    <PlanFeature name="${xmlEsc(f.name)}" desc="${xmlEsc(f.code)}">`);
+      out.push(`      <CoordGeom><IrregularLine><PntList3D>${pts.map((p) => P(p.x, p.y, p.z)).join(' ')}</PntList3D></IrregularLine></CoordGeom>`);
+      out.push('    </PlanFeature>');
+    }
+    out.push('  </PlanFeatures>');
+  }
+  out.push('</LandXML>');
+  return out.join('\n');
+}
+
+// ---------------------------------------------------------------- Eş yükselti DXF
+// lines: [{ z, pts: [[x,y]], major: bool }]
+export function contoursToDXF(lines, crs) {
+  const out = [];
+  const w = (c, v) => out.push(String(c), String(v));
+  w(0, 'SECTION'); w(2, 'HEADER'); w(9, '$ACADVER'); w(1, 'AC1009'); w(0, 'ENDSEC');
+  w(0, 'SECTION'); w(2, 'TABLES'); w(0, 'TABLE'); w(2, 'LAYER'); w(70, 2);
+  for (const [n, c] of [['ESYUKSELTI_ANA', 1], ['ESYUKSELTI_ARA', 8]]) { w(0, 'LAYER'); w(2, n); w(70, 0); w(62, c); w(6, 'CONTINUOUS'); }
+  w(0, 'ENDTAB'); w(0, 'ENDSEC');
+  w(0, 'SECTION'); w(2, 'ENTITIES');
+  for (const l of lines) {
+    const L = l.major ? 'ESYUKSELTI_ANA' : 'ESYUKSELTI_ARA';
+    w(0, 'POLYLINE'); w(8, L); w(66, 1); w(10, 0); w(20, 0); w(30, l.z); w(70, 8);
+    for (const [x, y] of l.pts) { const [wx, wy] = crs.toWorld(x, y); w(0, 'VERTEX'); w(8, L); w(10, wx); w(20, wy); w(30, l.z); w(70, 32); }
+    w(0, 'SEQEND'); w(8, L);
+  }
+  w(0, 'ENDSEC'); w(0, 'EOF');
+  return out.join('\r\n');
+}
+
+// ---------------------------------------------------------------- Enkesit CSV
+export function sectionsToCSV(sections, stationText) {
+  const rows = ['istasyon;yuzey;ofset;X;Y;Z'];
+  for (const s of sections) for (const ser of s.series) for (const p of ser.pts) {
+    rows.push([stationText(s.station), ser.name, p.d.toFixed(3), p.x.toFixed(3), p.y.toFixed(3), p.z === p.z ? p.z.toFixed(3) : ''].join(';'));
+  }
+  return rows.join('\r\n');
 }

@@ -151,7 +151,10 @@ export function computeVolume(verts, dem, base) {
   else if (base.mode === 'highest') baseZ = Math.max(...boundary.map((p) => p.z));
   else if (base.mode === 'mean') baseZ = boundary.reduce((s, p) => s + p.z, 0) / (boundary.length || 1);
   if (base.mode === 'tin') baseFn = tinBase(verts, dem);
-  else baseFn = () => baseZ;
+  else if (base.mode === 'surface') {
+    if (!base.sampler) throw new Error('Taban yüzeyi bulunamadı.');
+    baseFn = (i, j, x, y) => base.sampler(x, y);
+  } else baseFn = () => baseZ;
 
   let cut = 0, fill = 0, cells = 0, nodata = 0;
   const ca = dem.cellArea;
@@ -164,7 +167,12 @@ export function computeVolume(verts, dem, base) {
     const dz = z - b;
     if (dz > 0) cut += dz * ca; else fill -= dz * ca;
   });
-  return { cut, fill, net: cut - fill, cells, nodata, area: cells * ca, baseZ, mode: base.mode };
+  const density = Number(base.density) || 0;
+  return {
+    cut, fill, net: cut - fill, cells, nodata, area: cells * ca, baseZ, mode: base.mode,
+    surfaceName: base.surfaceName || null, density,
+    tonnage: density > 0 ? { cut: cut * density, fill: fill * density, net: (cut - fill) * density } : null,
+  };
 }
 
 // Sınır köşelerinden üçgenlenmiş taban yüzeyi -> hücre bazında taban kotu tamponu

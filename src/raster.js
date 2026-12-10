@@ -157,46 +157,32 @@ export async function loadOrtho(files, crs, maxTex = 8192) {
   return loadOrthoImage(img, world, crs, maxTex);
 }
 
-async function loadOrthoTiff(file, crs, maxTex) {
-  const tiff = await fromBlob(file);
-  const base = await tiff.getImage();
-  const W = base.getWidth(), H = base.getHeight();
-  const [ox, oy] = base.getOrigin();
-  const [rx, ry] = base.getResolution();
-  let tw = W, th = H;
-  const s = Math.max(W / maxTex, H / maxTex, Math.sqrt((W * H) / 32_000_000)); // en fazla ~32 MP doku
-  if (s > 1) { tw = Math.round(W / s); th = Math.round(H / s); }
-
-  // En uygun önizleme (overview) seviyesini seç
-  let image = base;
-  const count = await tiff.getImageCount();
-  for (let k = 1; k < count; k++) {
-    const im = await tiff.getImage(k);
-    const subType = im.fileDirectory.getValue ? im.fileDirectory.getValue('NewSubfileType') : im.fileDirectory.NewSubfileType;
-    if (subType & 4) continue; // maske
-    if (im.getWidth() >= tw && im.getWidth() < image.getWidth()) image = im;
-  }
-
+// Bir GeoTIFF görüntüsünden (isteğe bağlı pencere ile) RGBA okur
+async function readTiffRGBA(image, { window, width, height, nodata, scaleRef }) {
   const spp = image.getSamplesPerPixel();
-  const pi = image.fileDirectory.getValue ? image.fileDirectory.getValue('PhotometricInterpretation') : image.fileDirectory.PhotometricInterpretation;
+  const fd = image.fileDirectory;
+  const pi = fd.getValue ? fd.getValue('PhotometricInterpretation') : fd.PhotometricInterpretation;
   let raster, bands;
   if (spp >= 3 && pi !== 6 && pi !== 3) {
     const samples = spp >= 4 ? [0, 1, 2, 3] : [0, 1, 2];
-    raster = await image.readRasters({ samples, width: tw, height: th, interleave: true });
+    raster = await image.readRasters({ samples, window, width, height, interleave: true });
     bands = samples.length;
   } else {
-    raster = await image.readRGB({ width: tw, height: th, interleave: true, enableAlpha: true });
-    bands = Math.round(raster.length / (tw * th));
+    raster = await image.readRGB({ window, width, height, interleave: true, enableAlpha: true });
+    bands = Math.round(raster.length / (width * height));
   }
-  const nodata = base.getGDALNoData();
-  // 16-bit / float ortofotolar için ölçekleme
-  let scale = 1;
-  if (!(raster instanceof Uint8Array || raster instanceof Uint8ClampedArray)) {
-    let mx = 0;
-    for (let k = 0; k < raster.length; k += 7) if (raster[k] > mx && isFinite(raster[k])) mx = raster[k];
-    scale = mx > 255 ? 255 / mx : mx <= 1.0001 ? 255 : 1;
+  // 16-bit / float ortofotolar için ölçekleme (ilk okumada belirlenir, sonra aynı ölçek kullanılır)
+  if (scaleRef.scale === undefined) {
+    let scale = 1;
+    if (!(raster instanceof Uint8Array || raster instanceof Uint8ClampedArray)) {
+      let mx = 0;
+      for (let k = 0; k < raster.length; k += 7) if (raster[k] > mx && isFinite(raster[k])) mx = raster[k];
+      scale = mx > 255 ? 255 / mx : mx <= 1.0001 ? 255 : 1;
+    }
+    scaleRef.scale = scale;
   }
-  const n = tw * th;
+  const scale = scaleRef.scale;
+  const n = width * height;
   const rgba = new Uint8Array(n * 4);
   for (let p = 0; p < n; p++) {
     const r = raster[p * bands], g = raster[p * bands + 1], b = raster[p * bands + 2];
@@ -207,11 +193,64 @@ async function loadOrthoTiff(file, crs, maxTex) {
     if (nodata !== null && r === nodata && g === nodata && b === nodata) a = 0;
     rgba[p * 4 + 3] = a;
   }
+  return rgba;
+}
+
+async function loadOrthoTiff(file, crs, maxTex) {
+  const tiff = await fromBlob(file);
+  const base = await tiff.getImage();
+  const W = base.getWidth(), H = base.getHeight();
+  const [ox, oy] = base.getOrigin();
+  const [rx, ry] = base.getResolution();
+  let tw = W, th = H;
+  const s = Math.max(W / maxTex, H / maxTex, Math.sqrt((W * H) / 32_000_000)); // en fazla ~32 MP doku
+  if (s > 1) { tw = Math.round(W / s); th = Math.round(H / s); }
+
+  // Önizleme (overview) seviyeleri: maske olmayan görüntüler, büyükten küçüğe
+  const levels = [base];
+  const count = await tiff.getImageCount();
+  for (let k = 1; k < count; k++) {
+    const im = await tiff.getImage(k);
+    const subType = im.fileDirectory.getValue ? im.fileDirectory.getValue('NewSubfileType') : im.fileDirectory.NewSubfileType;
+    if (subType & 4) continue; // maske
+    levels.push(im);
+  }
+  levels.sort((a, b) => b.getWidth() - a.getWidth());
+  // istenen genişlikten büyük/eşit en küçük seviye
+  const pick = (need) => { let im = levels[0]; for (const l of levels) if (l.getWidth() >= need) im = l; return im; };
+
+  const nodata = base.getGDALNoData();
+  const scaleRef = {};
+  const flip = ry > 0; // nadir: güneyden kuzeye satırlar
+  const rgba = await readTiffRGBA(pick(tw), { width: tw, height: th, nodata, scaleRef });
   let topY = oy;
-  if (ry > 0) { flipRows(rgba, tw, th, 4); topY = oy + H * ry; }
+  if (flip) { flipRows(rgba, tw, th, 4); topY = oy + H * ry; }
   const [minX, maxY] = crs.toModel(ox, topY);
   const [maxX, minY] = crs.toModel(ox + W * Math.abs(rx), topY - H * Math.abs(ry));
-  return { rgba, width: tw, height: th, bounds: { minX, maxX, minY, maxY }, name: file.name };
+  const bounds = { minX, maxX, minY, maxY };
+
+  // Görünen bölgeyi özgün çözünürlükte okur (yakınlaştırmada ayrıntı dokusu için)
+  const readRegion = async (rb, maxPx) => {
+    const fx = (x) => ((x - minX) / (maxX - minX)) * W, fy = (y) => ((maxY - y) / (maxY - minY)) * H;
+    let x0 = Math.max(0, Math.floor(fx(rb.minX))), x1 = Math.min(W, Math.ceil(fx(rb.maxX)));
+    let y0 = Math.max(0, Math.floor(fy(rb.maxY))), y1 = Math.min(H, Math.ceil(fy(rb.minY)));
+    if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+    const ds = Math.max(1, (x1 - x0) / maxPx, (y1 - y0) / maxPx);
+    const ow = Math.max(1, Math.round((x1 - x0) / ds)), oh = Math.max(1, Math.round((y1 - y0) / ds));
+    const im = pick(Math.ceil(W / ds));
+    const k = im.getWidth() / W, kh = im.getHeight() / H;
+    // Dosya satırları güneyden başlıyorsa pencere satırlarını çevir
+    const wy0 = flip ? H - y1 : y0, wy1 = flip ? H - y0 : y1;
+    const win = [Math.floor(x0 * k), Math.floor(wy0 * kh), Math.max(Math.floor(x0 * k) + 1, Math.ceil(x1 * k)), Math.max(Math.floor(wy0 * kh) + 1, Math.ceil(wy1 * kh))];
+    const out = await readTiffRGBA(im, { window: win, width: ow, height: oh, nodata, scaleRef });
+    if (flip) flipRows(out, ow, oh, 4);
+    // Pencerenin gerçek model sınırları (tam piksel kenarları)
+    const px0 = win[0] / k, px1 = win[2] / k;
+    const py0 = flip ? H - win[3] / kh : win[1] / kh, py1 = flip ? H - win[1] / kh : win[3] / kh;
+    const bx = (p) => minX + (p / W) * (maxX - minX), by = (p) => maxY - (p / H) * (maxY - minY);
+    return { rgba: out, width: ow, height: oh, bounds: { minX: bx(px0), maxX: bx(px1), maxY: by(py0), minY: by(py1) } };
+  };
+  return { rgba, width: tw, height: th, bounds, name: file.name, fullWidth: W, fullHeight: H, readRegion };
 }
 
 async function loadOrthoImage(file, worldFile, crs, maxTex) {
@@ -232,7 +271,26 @@ async function loadOrthoImage(file, worldFile, crs, maxTex) {
   const ctx = canvas.getContext('2d');
   ctx.drawImage(bmp, 0, 0, tw, th);
   const rgba = new Uint8Array(ctx.getImageData(0, 0, tw, th).data.buffer);
-  return { rgba, width: tw, height: th, bounds, name: file.name };
+  const out = { rgba, width: tw, height: th, bounds, name: file.name, fullWidth: W, fullHeight: H };
+  // Görüntü küçültüldüyse: görünen bölgeyi özgün çözünürlükte kırp (ayrıntı dokusu)
+  if (s > 1) {
+    out.readRegion = async (rb, maxPx) => {
+      const b = out.bounds;
+      if (!b) return null;
+      const fx = (x) => ((x - b.minX) / (b.maxX - b.minX)) * W, fy = (y) => ((b.maxY - y) / (b.maxY - b.minY)) * H;
+      const x0 = Math.max(0, Math.floor(fx(rb.minX))), x1 = Math.min(W, Math.ceil(fx(rb.maxX)));
+      const y0 = Math.max(0, Math.floor(fy(rb.maxY))), y1 = Math.min(H, Math.ceil(fy(rb.minY)));
+      if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+      const ds = Math.max(1, (x1 - x0) / maxPx, (y1 - y0) / maxPx);
+      const ow = Math.max(1, Math.round((x1 - x0) / ds)), oh = Math.max(1, Math.round((y1 - y0) / ds));
+      const cv = new OffscreenCanvas(ow, oh);
+      const c2 = cv.getContext('2d');
+      c2.drawImage(bmp, x0, y0, x1 - x0, y1 - y0, 0, 0, ow, oh);
+      const bx = (p) => b.minX + (p / W) * (b.maxX - b.minX), by = (p) => b.maxY - (p / H) * (b.maxY - b.minY);
+      return { rgba: new Uint8Array(c2.getImageData(0, 0, ow, oh).data.buffer), width: ow, height: oh, bounds: { minX: bx(x0), maxX: bx(x1), maxY: by(y0), minY: by(y1) } };
+    };
+  } else bmp.close?.();
+  return out;
 }
 
 // ---------------------------------------------------------------- Demo veri

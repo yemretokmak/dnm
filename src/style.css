@@ -155,3 +155,36 @@ body.has-profile #profilePanel { display: block; }
 #dialog[hidden] { display: none; }
 #dialog .dlg { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; max-width: 420px; }
 #dialog .row { justify-content: flex-end; }
+/* Analiz ve yüzeyler */
+.row.tight { margin-top: 0; align-items: center; gap: 5px; flex-wrap: nowrap; }
+.w70 { width: 62px !important; }
+button.mini { padding: 1px 6px; font-size: 11px; border-radius: 4px; }
+.panel h3 button.mini { margin-left: auto; text-transform: none; letter-spacing: 0; }
+#surfList { list-style: none; margin: 0; padding: 0; }
+#surfList li { display: flex; align-items: center; gap: 6px; padding: 4px 4px; border-radius: 5px; }
+#surfList li:hover { background: var(--panel2); }
+#surfList .sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+#surfList .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#surfList .ty { color: var(--muted); font-size: 11px; }
+.xyform { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 8px; }
+.xyform[hidden] { display: none; }
+.xyform #xyName, .xyform #xyAdd { grid-column: span 2; }
+.field > .row { margin-top: 0; }
+details.box summary { cursor: pointer; font-weight: 600; font-size: 12px; }
+details.box[open] summary { margin-bottom: 8px; }
+.vtable { width: 100%; margin-top: 6px; }
+.vtable input { width: 86px; padding: 2px 4px; font-size: 11px; }
+#legend {
+  position: absolute; left: 12px; bottom: 12px; width: 210px; background: rgba(14, 19, 26, 0.88);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; z-index: 5;
+}
+#legend[hidden] { display: none; }
+#legend .bar { height: 12px; border-radius: 3px; margin: 6px 0 2px; }
+#legend .ends { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+body.has-profile #profilePanel { display: grid; grid-template-rows: auto 1fr; height: 210px; }
+#secNav { display: flex; gap: 6px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+#secNav[hidden] { display: none; }
+#secNav input[type='range'] { flex: 1; max-width: 420px; }
+#secLabel { min-width: 150px; font-variant-numeric: tabular-nums; }
+.ctrow { margin-bottom: 4px; }
+.ctrow label.inline { flex: 1; white-space: nowrap; }

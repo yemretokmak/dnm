@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DNM Arazi 3B — DEM + Ortofoto Ölçüm</title>
-  <meta name="claude:search" content="Tarayıcıda çalışan 3B arazi ölçüm aracı: DEM ve ortofoto GeoTIFF dosyalarını birleştirip üç boyutlu gösterir. Kullanıcı arazi üzerinde nokta okur, çoklu çizgi ve kapalı alan çizer; uzunluk, eğim, profil, alan ve kazı/dolgu hacmi hesaplar. Koyu temalı, araç çubuklu bir masaüstü CBS / fotogrametri yazılımına benzer." />
+  <meta name="claude:search" content="Tarayıcıda çalışan 3B arazi ölçüm aracı: DEM ve ortofoto GeoTIFF dosyalarını birleştirip üç boyutlu gösterir. Kullanıcı nokta okur, çizgi ve alan çizer; profil, enkesit, eş yükselti, alan, stok hacmi ve tonaj, iki yüzey arası kazı/dolgu haritası, TIN ve şevli platform/yol tasarımı yapar. Koyu temalı, araç çubuklu bir masaüstü CBS / fotogrametri yazılımına benzer." />
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
@@ -44,6 +44,7 @@
         <option value="1024" selected>Ağ: Orta</option>
         <option value="2048">Ağ: Yüksek</option>
       </select>
+      <label class="inline" title="Köşelere yakala (S)"><input id="chkSnap" type="checkbox" checked /> Yakala</label>
       <label class="inline"><input id="chkLabels" type="checkbox" checked /> Etiket</label>
       <label class="inline"><input id="chkWire" type="checkbox" /> Tel kafes</label>
     </div>
@@ -56,6 +57,9 @@
           <button data-export="geojson">GeoJSON</button>
           <button data-export="csv">CSV (koordinatlar)</button>
           <button data-export="dxf">DXF (3B)</button>
+          <button data-export="landxml">LandXML (yüzeyler + nesneler)</button>
+          <button data-export="contours">Eş yükselti eğrileri (DXF)</button>
+          <button data-export="report">Ölçüm raporu (HTML)</button>
         </div>
       </div>
     </div>
@@ -67,8 +71,31 @@
         <h3>Katmanlar</h3>
         <div id="layerInfo" class="muted">Veri yüklenmedi.</div>
       </section>
+      <section>
+        <h3>Analiz</h3>
+        <div class="row tight ctrow"><label class="inline"><input id="chkContours" type="checkbox" /> Eş yükselti</label>
+          <input id="ctInterval" type="number" step="0.1" min="0" placeholder="oto" title="Aralık (m), boş = otomatik" class="w70" /><span class="muted">m</span>
+          <button id="btnContourDxf" class="mini" title="DXF olarak kaydet">DXF</button></div>
+        <div id="ctInfo" class="small muted"></div>
+        <div class="field"><label>Harita</label><select id="mapMode"></select></div>
+        <div class="field" id="mapTolRow" hidden><label>Tolerans (m)</label><input id="mapTol" type="number" step="0.01" min="0" value="0.05" /></div>
+        <div class="row"><button id="btnExtract" hidden>Kazı/dolgu alanlarını çıkar</button></div>
+        <div class="row"><button id="btnCompare" title="Başka tarihli veya tasarım DEM'i">+ Karşılaştırma DEM'i</button>
+          <button id="btnTin" title="Görünür nokta, çizgi ve alanlardan TIN (seçili alan sınır olur)">TIN oluştur</button>
+          <button id="btnReport">Rapor</button></div>
+      </section>
+      <section>
+        <h3>Yüzeyler <span id="surfCount" class="badge">0</span></h3>
+        <ul id="surfList" class="list"></ul>
+      </section>
       <section class="grow">
-        <h3>Nesneler <span id="objCount" class="badge">0</span></h3>
+        <h3>Nesneler <span id="objCount" class="badge">0</span><button id="btnAddXY" class="mini" title="Koordinatla nokta ekle">+ XY</button></h3>
+        <div id="xyForm" class="xyform" hidden>
+          <input id="xyX" type="number" step="0.001" placeholder="X (Doğu)" />
+          <input id="xyY" type="number" step="0.001" placeholder="Y (Kuzey)" />
+          <input id="xyName" type="text" placeholder="Ad (isteğe bağlı)" />
+          <button id="xyAdd" class="primary">Nokta ekle</button>
+        </div>
         <ul id="objList"></ul>
       </section>
     </aside>
@@ -77,6 +104,7 @@
       <canvas id="canvas3d"></canvas>
       <div id="labels"></div>
       <div id="compass" title="Kuzey"><div class="needle">N</div></div>
+      <div id="legend" hidden></div>
       <div id="hint"></div>
       <div id="drawBar" hidden>
         <button id="dbUndo">↶ Geri al</button>
@@ -107,18 +135,27 @@
   </main>
 
   <section id="profilePanel">
+    <div id="secNav" hidden>
+      <button id="secPrev" title="Önceki enkesit">◀</button>
+      <input id="secSlider" type="range" min="0" max="0" value="0" />
+      <button id="secNext" title="Sonraki enkesit">▶</button>
+      <span id="secLabel"></span>
+      <button id="secBack">Boyuna profile dön</button>
+    </div>
     <canvas id="profileCanvas"></canvas>
   </section>
 
   <footer id="status">
     <span id="stCoord">X: -   Y: -   Z: -</span>
     <span id="stCrs"></span>
+    <span id="stDetail"></span>
     <span id="stTool"></span>
   </footer>
 
   <input id="fileDem" type="file" accept=".tif,.tiff" hidden />
   <input id="fileOrtho" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png,.webp,.jgw,.pgw,.tfw,.wld" multiple hidden />
   <input id="fileProject" type="file" accept=".dnm,.json" hidden />
+  <input id="fileCompare" type="file" accept=".tif,.tiff" hidden />
   <input id="fileImport" type="file" accept=".geojson,.json,.csv,.txt" hidden />
 
   <script type="module" src="/src/main.js"></script>

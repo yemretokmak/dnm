@@ -8,6 +8,12 @@ import { Feature, TYPE_LABEL, makeLine, makePoints, disposeObject3D, setLineReso
 import { computeVolume, profile } from './measure.js';
 import { ProfileChart } from './profile.js';
 import * as io from './io.js';
+import { contourSegments, joinSegments, levelsFor, autoInterval } from './contours.js';
+import { TinSurface, buildSurfaceMesh, gridToMesh } from './surfaces.js';
+import { gradeDesign, applyGrade } from './design.js';
+import { crossSections, multiProfile, stationText } from './sections.js';
+import { cutFillMap, slopeMap, elevationMap, extractCutFillAreas } from './maps.js';
+import { buildReport } from './report.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -20,6 +26,9 @@ const state = {
   drag: null, hoverPoint: null,
   // Masaüstü: yüklü veri dosyalarının yolları ve proje durumu
   demSource: null, orthoSource: null, projectPath: null, dirty: false,
+  // Analiz
+  surfaces: [], contours: { on: false, interval: null, lines: null, obj: null },
+  map: { mode: '', data: null }, sections: null, snap: true, snapHit: null,
 };
 
 // ------------------------------------------------------------------ Sahne
@@ -56,7 +65,9 @@ scene.add(sun);
 const terrainRoot = new THREE.Group();
 const featureRoot = new THREE.Group();
 const tempRoot = new THREE.Group();
-scene.add(terrainRoot, featureRoot, tempRoot);
+// Yüzey ağları ve eş yükselti eğrileri: Y = kot - zBase, dikey abartı grup ölçeğiyle
+const surfRoot = new THREE.Group();
+scene.add(terrainRoot, surfRoot, featureRoot, tempRoot);
 
 const cursorMarker = makePoints([0, 0, 0], 0xffffff, 9);
 cursorMarker.visible = false;
@@ -95,6 +106,72 @@ function animate() {
 }
 resize();
 animate();
+
+// ------------------------------------------------------------------ Ortofoto ayrıntı dokusu
+// Ana doku büyük ortofotolarda küçültülür; yakınlaştıkça görünen bölge özgün çözünürlükte okunur.
+const DETAIL_PX = Math.min(4096, renderer.capabilities.maxTextureSize);
+let detailTimer = 0, detailSeq = 0, detailBusy = false;
+function scheduleDetail() { clearTimeout(detailTimer); detailTimer = setTimeout(updateDetail, 300); }
+controls.addEventListener('change', scheduleDetail);
+function setDetailStatus(txt) { const el = $('stDetail'); if (el) el.textContent = txt; }
+async function updateDetail() {
+  const t = state.terrain, o = state.ortho;
+  if (!t || !o?.bounds) { setDetailStatus(''); return; }
+  const ob = o.bounds;
+  const baseRes = (ob.maxX - ob.minX) / o.width;
+  const fullRes = (ob.maxX - ob.minX) / (o.fullWidth || o.width);
+  const cm = (m) => (m < 1 ? `${(m * 100).toFixed(m < 0.1 ? 1 : 0)} cm` : `${m.toFixed(2)} m`);
+  if (!o.readRegion) { setDetailStatus(`Ortofoto: ${cm(baseRes)}/px`); return; }
+  if (detailBusy) { scheduleDetail(); return; }
+  const dist = camera.position.distanceTo(controls.target);
+  const vh = viewport.clientHeight || 800;
+  const pix = (2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / vh; // hedefte 1 ekran pikselinin yer boyu
+  if (pix >= baseRes * 0.9) {
+    if (t.detail) t.setDetail(null);
+    t.detail = null;
+    setDetailStatus(`Ortofoto: ${cm(baseRes)}/px`);
+    return;
+  }
+  const need = Math.max(pix, fullRes);
+  const half = (DETAIL_PX / 2) * need;
+  const tgt = t.fromScene(controls.target);
+  // Görünen ayak izi: ekran noktalarının hedef yüksekliğindeki yatay düzlemle kesişimi
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -controls.target.y);
+  const rc = new THREE.Raycaster(), hit = new THREE.Vector3();
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const fx of [-1, 0, 1]) for (const fy of [-1, 0, 1]) {
+    rc.setFromCamera({ x: fx, y: fy }, camera);
+    if (!rc.ray.intersectPlane(plane, hit)) continue;
+    const m = t.fromScene(hit);
+    x0 = Math.min(x0, m.x); x1 = Math.max(x1, m.x); y0 = Math.min(y0, m.y); y1 = Math.max(y1, m.y);
+  }
+  if (!(x1 > x0)) { x0 = tgt.x - half; x1 = tgt.x + half; y0 = tgt.y - half; y1 = tgt.y + half; }
+  // Biraz pay bırak (küçük kaydırmalarda yeniden okumamak için), çözünürlük sınırına göre kırp
+  const padX = (x1 - x0) * 0.15, padY = (y1 - y0) * 0.15;
+  const region = {
+    minX: Math.max(ob.minX, x0 - padX, tgt.x - half), maxX: Math.min(ob.maxX, x1 + padX, tgt.x + half),
+    minY: Math.max(ob.minY, y0 - padY, tgt.y - half), maxY: Math.min(ob.maxY, y1 + padY, tgt.y + half),
+  };
+  if (!(region.maxX > region.minX && region.maxY > region.minY)) { t.setDetail(null); t.detail = null; return; }
+  const cur = t.detail;
+  if (cur) {
+    const cb = cur.bounds, curRes = (cb.maxX - cb.minX) / cur.width;
+    const inside = (x, y) => x >= cb.minX && x <= cb.maxX && y >= cb.minY && y <= cb.maxY;
+    // Görünen alanın çekirdeği mevcut ayrıntıda ve çözünürlük yeterliyse yeniden okuma
+    const core = { minX: Math.max(region.minX, x0), maxX: Math.min(region.maxX, x1), minY: Math.max(region.minY, y0), maxY: Math.min(region.maxY, y1) };
+    if (inside(core.minX, core.minY) && inside(core.maxX, core.maxY) && curRes <= need * 1.6 && curRes >= need * 0.4) return;
+  }
+  const seq = ++detailSeq;
+  detailBusy = true;
+  try {
+    const d = await o.readRegion(region, DETAIL_PX);
+    if (seq === detailSeq && state.terrain === t && state.ortho === o) {
+      t.setDetail(d, renderer);
+      if (d) setDetailStatus(`Ortofoto: ${cm((d.bounds.maxX - d.bounds.minX) / d.width)}/px (özgün ${cm(fullRes)})`);
+    }
+  } catch (e) { console.warn('Ayrıntı dokusu okunamadı', e); }
+  detailBusy = false;
+}
 
 // ------------------------------------------------------------------ Yükleme
 function setLoading(text) {
@@ -195,11 +272,17 @@ function applyData(dem, ortho, refit) {
   t.wire.visible = $('chkWire').checked;
   // Var olan nesnelerin kotlarını yeni DEM'den güncelle
   for (const f of state.features) {
-    for (const p of f.verts) { const z = dem.sample(p.x, p.y); if (z === z) p.z = z; }
+    if (!f.manualZ) for (const p of f.verts) { const z = dem.sample(p.x, p.y); if (z === z) p.z = z; }
     f.volume = null;
     f.computeStats(dem);
   }
+  surfRoot.scale.y = state.exag;
   rebuildAll();
+  rebuildSurfaceObjs();
+  t.detail = null;
+  scheduleDetail();
+  updateContours();
+  reapplyMap();
   $('welcome').hidden = true;
   $('stCrs').textContent = `KKS: ${dem.crs.label}`;
   updateLayerInfo();
@@ -291,6 +374,7 @@ function addVertex(p) {
   if (last && Math.hypot(last.x - p.x, last.y - p.y) < 1e-6) return;
   v.push({ x: p.x, y: p.y, z: p.z });
   updatePreview();
+  markDirty();
 }
 function undoVertex() {
   if (!state.drawing) return;
@@ -351,7 +435,10 @@ function updatePreview() {
     for (let k = 0; k < q.length; k++) { const a = q[k], b = q[(k + 1) % q.length]; s += a.x * b.y - b.x * a.y; }
     txt += ` · Alan: ${fmtArea(Math.abs(s) / 2)}`;
   }
-  $('hint').textContent = txt + '  —  Enter/çift tık: bitir, Esc: iptal';
+  const hp = state.hoverPoint;
+  if (hp?.snapped) txt += ' · ⌖ köşeye yakalandı';
+  if (hp?.angle !== undefined) txt += ` · ∠ ${hp.angle.toFixed(0)}°`;
+  $('hint').textContent = txt + '  —  Enter/çift tık: bitir, Shift: 45° kılavuz, Esc: iptal';
 }
 
 // ------------------------------------------------------------------ Nesne yönetimi
@@ -364,6 +451,8 @@ function addFeature(f) {
 }
 function removeFeature(f) {
   markDirty();
+  if (f.design) { const sf = surfaceById(f.design.surfaceId); if (sf) removeSurface(sf); }
+  if (state.sections?.f === f) closeSections();
   disposeObject3D(f.object3d);
   state.features = state.features.filter((x) => x !== f);
   if (state.selected === f) select(null);
@@ -377,6 +466,7 @@ function rebuildFeature(f) {
 function rebuildAll() {
   for (const f of state.features) rebuildFeature(f);
   updatePreview();
+  drawSectionLine();
 }
 function select(f) {
   const prev = state.selected;
@@ -418,6 +508,11 @@ function zoomTo(f) {
 
 const kv = (rows) => `<dl class="kv">${rows.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
 
+function surfOptions(sel) {
+  return state.surfaces.map((sf) => `<option value="surface:${sf.id}" ${sel === `surface:${sf.id}` ? 'selected' : ''}>Yüzey: ${esc(sf.name)}</option>`).join('');
+}
+const num = (v, d = 2) => (v === v && v !== undefined && v !== null ? Number(v).toFixed(d) : '');
+
 function renderProps() {
   const f = state.selected, el = $('props');
   if (!f || !state.dem) { el.innerHTML = '<span class="muted">Bir nesne seçin veya çizin.</span>'; el.className = ''; return; }
@@ -427,10 +522,11 @@ function renderProps() {
     <div class="field"><label>Ad</label><input type="text" id="pName" value="${esc(f.name)}"/></div>
     <div class="field"><label>Kod</label><input type="text" id="pCode" value="${esc(f.code)}" placeholder="ör. BINA, YOL"/></div>
     <div class="field"><label>Renk</label><input type="color" id="pColor" value="${f.color}"/></div>
-    <div class="muted small">${TYPE_LABEL[f.type]} · ${f.verts.length} köşe</div>`;
+    <div class="muted small">${TYPE_LABEL[f.type]} · ${f.verts.length} köşe${f.manualZ ? ' · kotlar elle girildi' : ''}</div>`;
   if (f.type === 'point') {
     const c = coordText(f.verts[0]);
-    body += kv([['X (Doğu)', c.x], ['Y (Kuzey)', c.y], ['Z (Kot)', c.z + ' m']]);
+    body += kv([['X (Doğu)', c.x], ['Y (Kuzey)', c.y], ['Z (Kot)', c.z + ' m'],
+      ...state.surfaces.map((sf) => { const z = sf.surface.sample(f.verts[0].x, f.verts[0].y); return [esc(sf.name), z === z ? `${z.toFixed(3)} m (Δ ${(f.verts[0].z - z).toFixed(3)})` : '-']; })]);
     body += `<div class="row"><button id="pCopy">Koordinatı kopyala</button></div>`;
   } else if (f.type === 'polyline' && s) {
     body += kv([
@@ -439,6 +535,24 @@ function renderProps() {
       ['Ortalama eğim', fmt(s.avgSlope) + ' %'], ['Maks. eğim', fmt(s.maxSlope) + ' %'],
       ['En düşük / yüksek', `${fmt(s.zmin)} / ${fmt(s.zmax)} m`], ['Toplam çıkış / iniş', `${fmt(s.gain)} / ${fmt(s.loss)} m`],
     ]);
+    const sec = f.secParams || (f.secParams = { interval: 20, half: 25 });
+    body += `<details class="box" open><summary>Enkesitler</summary>
+      <div class="field"><label>Aralık (m)</label><input type="number" id="secInt" min="0.5" step="0.5" value="${sec.interval}"/></div>
+      <div class="field"><label>Yarı gen. (m)</label><input type="number" id="secHalf" min="1" step="1" value="${sec.half}"/></div>
+      <div class="row"><button id="secShow" class="primary">Enkesitleri göster</button><button id="secCsv">CSV</button></div></details>`;
+    const dp = f.designParams?.kind === 'corridor' ? f.designParams : { kind: 'corridor', width: 6, cutSlope: 1, fillSlope: 1.5 };
+    body += `<details class="box"><summary>Yol / kanal tasarımı</summary>
+      <div class="muted small">Merkez hattı kotları köşe kotlarından alınır. Boyuna eğim vermek için:</div>
+      <div class="field"><label>Başl. kotu</label><input type="number" id="grStart" step="0.01" value="${num(f.verts[0].z)}"/></div>
+      <div class="field"><label>Eğim (%)</label><input type="number" id="grPct" step="0.1" value="${num(s.avgSlope, 2)}"/></div>
+      <div class="row"><button id="grApply">Eğimi uygula</button><button id="grReset">Kotları araziden al</button></div>
+      <div class="field"><label>Genişlik (m)</label><input type="number" id="dWidth" min="0" step="0.5" value="${dp.width}"/></div>
+      ${slopeFields(dp)}
+      <div class="row"><button id="dRun" class="primary">Tasarla</button>${f.design ? '<button id="dMap">Kazı/dolgu haritası</button><button id="dDel" class="danger">Tasarımı sil</button>' : ''}</div>
+      ${designResult(f)}</details>`;
+    body += `<details class="box"><summary>Aralıklı nokta</summary>
+      <div class="field"><label>Aralık (m)</label><input type="number" id="ipInt" min="0.1" step="0.5" value="${f.ipInt || 10}"/></div>
+      <div class="row"><button id="ipRun">Çizgi boyunca nokta üret</button></div></details>`;
   } else if (f.type === 'polygon' && s) {
     body += kv([
       ['2B alan', fmtArea(s.area2d)], ['3B yüzey alanı', fmtArea(s.surfArea)],
@@ -447,27 +561,44 @@ function renderProps() {
       s.nodata ? ['NoData hücre', s.nodata] : null,
     ]);
     const vb = f.volumeBase, v = f.volume;
-    body += `<div class="box"><h4>Hacim (kazı / dolgu)</h4>
+    const modeVal = vb.mode === 'surface' ? `surface:${vb.surfaceId}` : vb.mode;
+    body += `<div class="box"><h4>Hacim / stok (kazı / dolgu)</h4>
       <div class="field"><label>Taban</label><select id="vMode">
         <option value="tin">Sınırdan üçgenlenmiş yüzey</option>
         <option value="lowest">Sınırın en düşük noktası</option>
         <option value="highest">Sınırın en yüksek noktası</option>
         <option value="mean">Sınır ortalama kotu</option>
         <option value="fixed">Sabit kot</option>
+        ${surfOptions(modeVal)}
       </select></div>
       <div class="field" id="vFixedRow" ${vb.mode === 'fixed' ? '' : 'hidden'}><label>Kot (m)</label><input type="number" step="0.01" id="vZ" value="${vb.z || fmtPlain(s.zmin)}"/></div>
+      <div class="field"><label>Yoğunluk</label><input type="number" step="0.01" min="0" id="vDens" value="${vb.density || ''}" placeholder="t/m³ (tonaj için)"/></div>
       <div class="row"><button id="vCalc" class="primary">Hacim hesapla</button></div>
       ${v ? kv([
-        ['Taban kotu', v.mode === 'tin' ? 'Üçgenlenmiş' : fmt(v.baseZ, 3) + ' m'],
+        ['Taban', v.mode === 'tin' ? 'Üçgenlenmiş sınır' : v.mode === 'surface' ? `Yüzey: ${esc(v.surfaceName)}` : fmt(v.baseZ, 3) + ' m'],
         ['<span class="cut">Kazı (taban üstü)</span>', `<span class="cut">${fmtVol(v.cut)}</span>`],
         ['<span class="fill">Dolgu (taban altı)</span>', `<span class="fill">${fmtVol(v.fill)}</span>`],
-        ['Net (kazı − dolgu)', fmtVol(v.net)], ['Hesaplanan alan', fmtArea(v.area)], ['Hücre sayısı', v.cells.toLocaleString('tr-TR')],
-      ]) : '<div class="muted small" style="margin-top:6px">Stok yığını için “Sınırdan üçgenlenmiş yüzey”, kazı çukuru için “Sabit kot” önerilir.</div>'}
+        ['Net (kazı − dolgu)', fmtVol(v.net)],
+        v.tonnage ? ['Tonaj (net)', `${fmt(v.tonnage.net)} t`] : null,
+        v.tonnage ? ['Tonaj kazı / dolgu', `${fmt(v.tonnage.cut)} / ${fmt(v.tonnage.fill)} t`] : null,
+        ['Hesaplanan alan', fmtArea(v.area)], ['Hücre sayısı', v.cells.toLocaleString('tr-TR')],
+      ]) : '<div class="muted small" style="margin-top:6px">Stok yığını için “Sınırdan üçgenlenmiş yüzey”, kazı çukuru için “Sabit kot”, iki tarih arası için karşılaştırma yüzeyi seçin.</div>'}
     </div>`;
+    const dp = f.designParams?.kind === 'pad' ? f.designParams : { kind: 'pad', zMode: 'flat', padZ: +fmtPlain(s.zmean), cutSlope: 1, fillSlope: 1.5 };
+    body += `<details class="box"><summary>Platform / gölet tasarımı (şevli)</summary>
+      <div class="field"><label>Taban</label><select id="dZMode"><option value="flat" ${dp.zMode !== 'vertex' ? 'selected' : ''}>Sabit kot</option><option value="vertex" ${dp.zMode === 'vertex' ? 'selected' : ''}>Köşe kotlarından eğimli</option></select></div>
+      <div class="field" id="dPadRow" ${dp.zMode === 'vertex' ? 'hidden' : ''}><label>Kot (m)</label><input type="number" id="dPadZ" step="0.01" value="${num(dp.padZ)}"/></div>
+      ${slopeFields(dp)}
+      <div class="row"><button id="dRun" class="primary">Tasarla</button>${f.design ? '<button id="dMap">Kazı/dolgu haritası</button><button id="dDel" class="danger">Tasarımı sil</button>' : ''}</div>
+      ${designResult(f)}</details>`;
+    body += `<details class="box"><summary>Arazi örnekleme → TIN</summary>
+      <div class="muted small">Alan içinde düzenli aralıklarla DEM'den nokta alıp sınırlı bir TIN yüzeyi üretir.</div>
+      <div class="field"><label>Aralık (m)</label><input type="number" id="smpInt" min="0.1" step="0.5" value="${num(Math.max(state.dem.res, Math.sqrt(s.area2d / 3000)), 1)}"/></div>
+      <div class="row"><button id="smpRun">Örnekle ve TIN oluştur</button></div></details>`;
   }
   if (f.type !== 'point') {
-    body += `<details class="box"><summary>Köşe koordinatları</summary><table class="small" style="width:100%;margin-top:6px">
-      ${f.verts.slice(0, 300).map((p, k) => { const c = coordText(p); return `<tr><td class="muted">${k + 1}</td><td>${c.x}</td><td>${c.y}</td><td>${c.z}</td></tr>`; }).join('')}
+    body += `<details class="box"><summary>Köşe koordinatları (Z düzenlenebilir)</summary><table class="small vtable">
+      ${f.verts.slice(0, 300).map((p, k) => { const c = coordText(p); return `<tr><td class="muted">${k + 1}</td><td>${c.x}</td><td>${c.y}</td><td><input type="number" step="0.001" data-vz="${k}" value="${p.z === p.z ? p.z.toFixed(3) : ''}"/></td></tr>`; }).join('')}
       </table></details>`;
   }
   body += `<div class="row"><button id="pZoom">Yakınlaş</button><button id="pDel" class="danger">Sil</button></div>`;
@@ -481,21 +612,89 @@ function renderProps() {
   $('pDel').addEventListener('click', () => removeFeature(f));
   $('pCopy')?.addEventListener('click', () => {
     const c = coordText(f.verts[0]);
-    navigator.clipboard?.writeText(`${f.name}\t${c.x}\t${c.y}\t${c.z}`);
+    navigator.clipboard?.writeText(`${f.name}\t${c.x}\t${c.y}\t${c.z}`).catch(() => {});
+    toast('Koordinat kopyalandı.');
   });
+  el.querySelectorAll('[data-vz]').forEach((inp) => inp.addEventListener('change', () => {
+    const k = +inp.dataset.vz, z = parseFloat(inp.value);
+    if (!isFinite(z)) return;
+    f.verts[k].z = z; f.manualZ = true; afterGeometryChange(f);
+  }));
+
   if (f.type === 'polygon') {
-    $('vMode').value = f.volumeBase.mode;
-    $('vMode').addEventListener('change', (e) => { f.volumeBase.mode = e.target.value; $('vFixedRow').hidden = e.target.value !== 'fixed'; });
+    $('vMode').value = modeValOf(f.volumeBase);
+    $('vMode').addEventListener('change', (e) => {
+      const v = e.target.value;
+      if (v.startsWith('surface:')) { f.volumeBase.mode = 'surface'; f.volumeBase.surfaceId = +v.split(':')[1]; }
+      else f.volumeBase.mode = v;
+      $('vFixedRow').hidden = v !== 'fixed';
+    });
     $('vCalc').addEventListener('click', () => {
       if (f.volumeBase.mode === 'fixed') f.volumeBase.z = parseFloat($('vZ').value);
+      f.volumeBase.density = parseFloat($('vDens').value) || 0;
       setLoading('Hacim hesaplanıyor…');
       setTimeout(() => {
-        try { f.volume = computeVolume(f.verts, state.dem, f.volumeBase); } catch (e) { showError(e); }
+        try { featureVolume(f); markDirty(); } catch (e) { showError(e); }
         setLoading(null);
         renderProps();
       }, 20);
     });
+    $('dZMode').addEventListener('change', (e) => { $('dPadRow').hidden = e.target.value === 'vertex'; });
+    $('smpRun').addEventListener('click', () => sampleToTin(f, parseFloat($('smpInt').value)));
   }
+  if (f.type === 'polyline') {
+    $('secShow').addEventListener('click', () => { readSecParams(f); openSections(f); });
+    $('secCsv').addEventListener('click', () => { readSecParams(f); exportSectionsCSV(f); });
+    $('grApply').addEventListener('click', () => {
+      f.verts = applyGrade(f.verts, parseFloat($('grStart').value), parseFloat($('grPct').value));
+      f.manualZ = true; afterGeometryChange(f);
+    });
+    $('grReset').addEventListener('click', () => {
+      for (const p of f.verts) { const z = state.dem.sample(p.x, p.y); if (z === z) p.z = z; }
+      f.manualZ = false; afterGeometryChange(f);
+    });
+    $('ipRun').addEventListener('click', () => { f.ipInt = parseFloat($('ipInt').value); intervalPoints(f, f.ipInt); });
+  }
+  if (f.type !== 'point') {
+    $('dRun').addEventListener('click', () => runDesign(f, readDesignParams(f)));
+    $('dMap')?.addEventListener('click', () => { const id = `cutfill:${f.design.surfaceId}`; $('mapMode').value = id; setMap(id); });
+    $('dDel')?.addEventListener('click', () => { const sf = surfaceById(f.design.surfaceId); if (sf) removeSurface(sf); f.design = null; renderProps(); });
+  }
+}
+const modeValOf = (vb) => (vb.mode === 'surface' ? `surface:${vb.surfaceId}` : vb.mode);
+const slopeFields = (dp) => `
+  <div class="field"><label>Kazı şevi</label><input type="number" id="dCut" min="0.05" step="0.1" value="${dp.cutSlope}" title="Yatay:Düşey (ör. 1 → 1/1)"/></div>
+  <div class="field"><label>Dolgu şevi</label><input type="number" id="dFill" min="0.05" step="0.1" value="${dp.fillSlope}" title="Yatay:Düşey (ör. 1.5 → 3/2)"/></div>
+  <div class="muted small">Şevler Y:D (yatay/düşey) — 1.5 = 3/2 şev.</div>`;
+function designResult(f) {
+  const d = f.design;
+  if (!d) return '';
+  return `${d.stale ? '<div class="small" style="color:#ffb74d;margin-top:6px">Nesne değişti — yeniden tasarlayın.</div>' : ''}` + kv([
+    ['<span class="cut">Kazı</span>', `<span class="cut">${fmtVol(d.cut)}</span>`],
+    ['<span class="fill">Dolgu</span>', `<span class="fill">${fmtVol(d.fill)}</span>`],
+    ['Net (kazı − dolgu)', fmtVol(d.net)],
+    ['Etki alanı (şevler dahil)', fmtArea(d.area)],
+    [d.kind === 'pad' ? 'Platform alanı' : 'Yol yüzeyi alanı', fmtArea(d.core)],
+    d.step > 1 ? ['Hesap ızgarası', `${d.step}× DEM hücresi`] : null,
+  ]);
+}
+function readDesignParams(f) {
+  const p = { kind: f.type === 'polygon' ? 'pad' : 'corridor', cutSlope: parseFloat($('dCut').value), fillSlope: parseFloat($('dFill').value) };
+  if (p.kind === 'pad') { p.zMode = $('dZMode').value; p.padZ = parseFloat($('dPadZ').value); }
+  else p.width = parseFloat($('dWidth').value);
+  return p;
+}
+function readSecParams(f) {
+  f.secParams = { interval: Math.max(0.5, parseFloat($('secInt').value) || 20), half: Math.max(1, parseFloat($('secHalf').value) || 25) };
+}
+function afterGeometryChange(f) {
+  f.volume = null;
+  if (f.design) f.design.stale = true;
+  f.computeStats(state.dem);
+  rebuildFeature(f);
+  renderProps();
+  showProfile(f);
+  markDirty();
 }
 const fmtPlain = (v) => (v === v ? v.toFixed(2) : '0');
 let tList, tFeat;
@@ -511,11 +710,16 @@ const chart = new ProfileChart($('profileCanvas'), (p) => {
   profileMarker.visible = true;
 });
 function showProfile(f) {
+  if (state.sections && state.sections.f !== f) closeSections(false);
+  if (state.sections) { renderSection(); return; }
   const has = f && f.type !== 'point' && f.verts.length >= 2 && state.dem;
   document.body.classList.toggle('has-profile', !!has);
+  $('secNav').hidden = true;
   profileMarker.visible = false;
-  if (has) chart.setData(profile(f.verts, state.dem, f.type === 'polygon'), f.color, `Profil — ${f.name}`);
-  else chart.setData(null);
+  if (!has) { chart.setData(null); return; }
+  const samplers = surfaceSamplers(f.color);
+  if (samplers.length === 1) chart.setData(profile(f.verts, state.dem, f.type === 'polygon'), f.color, `Boyuna profil — ${f.name}`);
+  else chart.setSeries(multiProfile(f.verts, state.dem, samplers, f.type === 'polygon'), `Boyuna profil — ${f.name}`);
 }
 
 // ------------------------------------------------------------------ Ekran-uzayı nesne seçimi
@@ -570,23 +774,25 @@ canvas.addEventListener('pointermove', (e) => {
 });
 function onMove(e) {
   if (!state.terrain) return;
-  const p = pick(e.clientX, e.clientY);
+  const p = guidedPick(e);
   state.hoverPoint = p;
+  cursorMarker.material.color.set(state.snapHit ? 0x00e5ff : 0xffffff);
   if (p) {
     const c = coordText(p);
     $('stCoord').textContent = `X: ${c.x}   Y: ${c.y}   Z: ${c.z} m`;
     const pos = cursorMarker.geometry.attributes.position;
     state.terrain.toScene(p.x, p.y, p.z).toArray(pos.array);
     pos.needsUpdate = true;
-    cursorMarker.visible = state.tool !== 'nav';
+    cursorMarker.visible = state.tool !== 'nav' || !!state.drag;
   } else {
     $('stCoord').textContent = 'X: -   Y: -   Z: -';
     cursorMarker.visible = false;
   }
   if (state.drag && p) {
     const { f, k } = state.drag;
-    f.verts[k] = { x: p.x, y: p.y, z: p.z };
+    f.verts[k] = { x: p.x, y: p.y, z: f.manualZ ? f.verts[k].z : p.z };
     f.volume = null;
+    if (f.design) f.design.stale = true;
     f.computeStats(state.dem);
     rebuildFeature(f);
   } else if (state.drawing) updatePreview();
@@ -625,8 +831,10 @@ canvas.addEventListener('pointerup', (e) => {
     select(featureAt(sx, sy));
     return;
   }
-  const p = pick(e.clientX, e.clientY);
+  const p = guidedPick(e);
   if (!p) return;
+  // Alan çizerken ilk köşeye yakalanınca alanı kapat
+  if (state.tool === 'polygon' && p.snapFirst && state.drawing?.verts.length >= 3) { finishDrawing(); return; }
   if (state.tool === 'point') {
     const f = new Feature('point', [p]);
     addFeature(f);
@@ -635,7 +843,7 @@ canvas.addEventListener('pointerup', (e) => {
     // Çift tıklamada aynı yere ikinci köşe eklenmesin
     const v = state.drawing?.verts;
     const last = v && v[v.length - 1];
-    if (last) { const s = toScreen(last); if (Math.hypot(s.x - sx, s.y - sy) < 5) return; }
+    if (last && !p.snapped) { const s = toScreen(last); if (Math.hypot(s.x - sx, s.y - sy) < 5) return; }
     addVertex(p);
   }
 });
@@ -665,6 +873,8 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'a') setTool('polygon');
   else if (k === 'f') fitView();
   else if (k === 't') topView();
+  else if (k === 'c') { $('chkContours').checked = !$('chkContours').checked; $('chkContours').dispatchEvent(new Event('change')); }
+  else if (k === 's') { $('chkSnap').checked = !$('chkSnap').checked; state.snap = $('chkSnap').checked; }
 });
 
 // ------------------------------------------------------------------ Araç çubuğu
@@ -687,6 +897,7 @@ $('exag').addEventListener('input', (e) => {
   state.terrain.setExaggeration(state.exag);
   const dy = tz * state.exag - controls.target.y;
   controls.target.y += dy; camera.position.y += dy;
+  surfRoot.scale.y = state.exag;
   rebuildAllDebounced();
 });
 let tAll;
@@ -708,8 +919,11 @@ $('chkWire').addEventListener('change', (e) => { if (state.terrain) state.terrai
 
 document.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', async () => {
   document.activeElement?.blur();
-  if (!state.features.length || !state.dem) { toast('Dışa aktarılacak nesne yok.', 'error'); return; }
-  const crs = state.dem.crs, kind = b.dataset.export;
+  const kind = b.dataset.export;
+  if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
+  if (['landxml', 'contours', 'report'].includes(kind)) { exportExtra(kind); return; }
+  if (!state.features.length) { toast('Dışa aktarılacak nesne yok.', 'error'); return; }
+  const crs = state.dem.crs;
   let r;
   if (kind === 'geojson') r = await io.download('olcumler.geojson', io.toGeoJSON(state.features, crs), 'application/geo+json');
   if (kind === 'csv') r = await io.download('koordinatlar.csv', io.toCSV(state.features, crs), 'text/csv');
@@ -739,6 +953,490 @@ async function importFile(file) {
   } catch (e) { showError(e); }
 }
 
+// ------------------------------------------------------------------ Yüzeyler (karşılaştırma DEM, TIN, tasarım)
+let surfSeq = 1;
+const SURF_COLORS = { dem: '#29b6f6', tin: '#ce93d8', design: '#ff9800' };
+const SURF_KIND = { dem: 'Karşılaştırma', tin: 'TIN', design: 'Tasarım' };
+const surfaceById = (id) => state.surfaces.find((x) => x.id === id);
+
+const SURF_PALETTE = ['#ff9800', '#e040fb', '#00e5ff', '#76ff03', '#ff4081', '#ffd740', '#40c4ff', '#b388ff'];
+function nextSurfColor(kind) {
+  const used = new Set(state.surfaces.map((x) => x.color));
+  return [SURF_COLORS[kind], ...SURF_PALETTE].find((c) => c && !used.has(c)) || SURF_PALETTE[state.surfaces.length % SURF_PALETTE.length];
+}
+function addSurface({ name, kind, surface, color, showMesh, source = null, path = null, boundary = null }) {
+  const sf = { id: surfSeq++, name, kind, surface, color: color || nextSurfColor(kind), showMesh: showMesh ?? kind !== 'dem', source, path, boundary, obj: null };
+  state.surfaces.push(sf);
+  buildSurfaceObj(sf);
+  renderSurfaces();
+  markDirty();
+  return sf;
+}
+function removeSurface(sf) {
+  disposeObject3D(sf.obj);
+  state.surfaces = state.surfaces.filter((x) => x !== sf);
+  if (sf.source?.design?.surfaceId === sf.id) sf.source.design = null;
+  for (const f of state.features) if (f.volumeBase.mode === 'surface' && f.volumeBase.surfaceId === sf.id) f.volumeBase.mode = 'tin';
+  if (state.map.mode === `cutfill:${sf.id}`) setMap('');
+  renderSurfaces();
+  renderProps();
+  if (state.selected) showProfile(state.selected);
+  markDirty();
+}
+function buildSurfaceObj(sf) {
+  disposeObject3D(sf.obj);
+  sf.obj = null;
+  if (!state.terrain || !sf.showMesh) return;
+  sf.obj = buildSurfaceMesh(sf.surface, state.terrain, { color: sf.color, opacity: sf.kind === 'design' ? 0.6 : 0.45, wire: sf.kind === 'tin' });
+  surfRoot.add(sf.obj);
+}
+function rebuildSurfaceObjs() { for (const sf of state.surfaces) buildSurfaceObj(sf); }
+function surfaceSamplers(terrainColor = '#9ccc65') {
+  return [
+    { name: 'Arazi', color: terrainColor, sample: (x, y) => state.dem.sample(x, y) },
+    ...state.surfaces.map((sf) => ({ name: sf.name, color: sf.color, sample: (x, y) => sf.surface.sample(x, y) })),
+  ];
+}
+function renderSurfaces() {
+  const ul = $('surfList');
+  $('surfCount').textContent = state.surfaces.length;
+  ul.innerHTML = state.surfaces.length ? '' : '<li class="muted small">Karşılaştırma DEM\'i, TIN veya tasarım ekleyin.</li>';
+  for (const sf of state.surfaces) {
+    const li = document.createElement('li');
+    li.innerHTML = `<input type="checkbox" ${sf.showMesh ? 'checked' : ''} title="3B'de göster"/>
+      <span class="sw" style="background:${sf.color}"></span>
+      <span class="nm" title="${esc(sf.name)}">${esc(sf.name)}</span><span class="ty">${SURF_KIND[sf.kind]}</span>
+      <button class="mini" title="Kazı/dolgu haritası">±</button><button class="mini danger" title="Sil">✕</button>`;
+    const [chk] = li.querySelectorAll('input');
+    const [bMap, bDel] = li.querySelectorAll('button');
+    chk.addEventListener('change', () => { sf.showMesh = chk.checked; buildSurfaceObj(sf); });
+    bMap.addEventListener('click', () => { const id = `cutfill:${sf.id}`; $('mapMode').value = id; setMap(id); });
+    bDel.addEventListener('click', () => removeSurface(sf));
+    ul.appendChild(li);
+  }
+  // Harita seçicisini güncelle
+  const sel = $('mapMode'), cur = sel.value;
+  sel.innerHTML = `<option value="">Yok</option><option value="elev">Kot renkleri</option><option value="slope">Eğim (°)</option>`
+    + state.surfaces.map((sf) => `<option value="cutfill:${sf.id}">Kazı/dolgu: arazi − ${esc(sf.name)}</option>`).join('');
+  sel.value = [...sel.options].some((o) => o.value === cur) ? cur : '';
+}
+
+async function loadCompareDem(file) {
+  if (!state.dem) { toast('Önce ana DEM\'i yükleyin.', 'error'); return null; }
+  try {
+    setLoading(`Karşılaştırma DEM'i okunuyor: ${file.name}`);
+    const d = await loadDEM(file);
+    if (d.crs.label !== state.dem.crs.label) toast(`Uyarı: koordinat sistemleri farklı görünüyor (${d.crs.label} / ${state.dem.crs.label}).`, 'error');
+    // Ana DEM ile aynı model koordinatlarına getir (coğrafi veride orijin farkı)
+    if (d.crs.geographic) {
+      const [wx, wy] = d.crs.toWorld(d.originX, d.originY);
+      [d.originX, d.originY] = state.dem.crs.toModel(wx, wy);
+      d.crs = state.dem.crs;
+    }
+    const sf = addSurface({ name: file.name, kind: 'dem', surface: d, path: filePath(file) });
+    toast(`Karşılaştırma yüzeyi eklendi: ${file.name}`);
+    setLoading(null);
+    return sf;
+  } catch (e) { showError(e); }
+  setLoading(null);
+  return null;
+}
+
+// ------------------------------------------------------------------ Eş yükselti eğrileri
+function updateContours() {
+  const c = state.contours;
+  disposeObject3D(c.obj);
+  c.obj = null; c.lines = null;
+  if (!c.on || !state.terrain) { $('ctInfo').textContent = ''; return; }
+  const t = state.terrain, dem = state.dem, g = t.grid;
+  const interval = c.interval || autoInterval(dem.minZ, dem.maxZ);
+  const levels = levelsFor(dem.minZ, dem.maxZ, interval);
+  const grid = { w: g.gw, h: g.gh, z: g.z, x: (i) => dem.cellX(g.cols[i]), y: (j) => dem.cellY(g.rows[j]) };
+  const segs = contourSegments(grid, levels);
+  const major = interval * 5;
+  const isMajor = (L) => Math.abs(L / major - Math.round(L / major)) < 1e-6;
+  const lift = Math.max(0.03, t.size * 0.0004);
+  const posMaj = [], posMin = [];
+  for (const [L, arr] of segs) {
+    const out = isMajor(L) ? posMaj : posMin;
+    for (let k = 0; k < arr.length; k += 2) out.push(arr[k] - t.ox, L - t.zBase + lift, -(arr[k + 1] - t.oy));
+  }
+  const grp = new THREE.Group();
+  for (const [pos, color, op] of [[posMin, 0xffffff, 0.45], [posMaj, 0xffd54f, 0.95]]) {
+    if (!pos.length) continue;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity: op }));
+    ls.renderOrder = 3;
+    grp.add(ls);
+  }
+  surfRoot.add(grp);
+  c.obj = grp;
+  c.segs = segs; c.isMajor = isMajor; c.used = interval;
+  $('ctInfo').textContent = `${levels.length} eğri · ${interval} m aralık (ana: ${+major.toFixed(3)} m)`;
+}
+function contourLinesForExport() {
+  const c = state.contours;
+  if (!c.segs) return [];
+  const out = [];
+  for (const [L, arr] of c.segs) for (const pts of joinSegments(arr)) out.push({ z: L, pts, major: c.isMajor(L) });
+  return out;
+}
+
+// ------------------------------------------------------------------ Tematik haritalar
+function setMap(mode) {
+  state.map.mode = mode;
+  state.map.data = null;
+  $('mapTolRow').hidden = !mode.startsWith('cutfill:');
+  $('btnExtract').hidden = !mode.startsWith('cutfill:');
+  if (!state.terrain || !mode) { state.terrain?.clearOverlay(); renderLegend(null); return; }
+  setLoading('Harita hesaplanıyor…');
+  setTimeout(() => {
+    try {
+      let m;
+      if (mode === 'elev') m = elevationMap(state.dem);
+      else if (mode === 'slope') m = slopeMap(state.dem);
+      else {
+        const sf = surfaceById(+mode.split(':')[1]);
+        if (!sf) throw new Error('Yüzey bulunamadı.');
+        m = cutFillMap(state.dem, sf.surface, Math.max(0, parseFloat($('mapTol').value) || 0));
+        // toplamlar
+        const g = m.grid, ca = g.px * g.py, tol = parseFloat($('mapTol').value) || 0;
+        let cut = 0, fill = 0;
+        for (const d of m.diff) { if (d !== d || Math.abs(d) < tol) continue; if (d > 0) cut += d * ca; else fill -= d * ca; }
+        m.totals = { cut, fill, name: sf.name };
+      }
+      state.map.data = m;
+      state.terrain.setOverlay(m.rgba, m.width, m.height, mode.startsWith('cutfill:') ? 0.85 : 0.7);
+      renderLegend(m);
+    } catch (e) { showError(e); }
+    setLoading(null);
+  }, 20);
+}
+function reapplyMap() { if (state.map.mode) setMap(state.map.mode); }
+function renderLegend(m) {
+  const el = $('legend');
+  if (!m) { el.hidden = true; return; }
+  const st = m.legend.stops;
+  const lo = st[0][0], hi = st[st.length - 1][0];
+  const grad = st.map(([v, c]) => `rgb(${c.map(Math.round).join(',')}) ${(((v - lo) / (hi - lo || 1)) * 100).toFixed(1)}%`).join(',');
+  el.innerHTML = `<b>${m.legend.title}</b><div class="bar" style="background:linear-gradient(90deg,${grad})"></div>
+    <div class="ends"><span>${fmt(lo, 1)}</span><span>${fmt(hi, 1)}</span></div>
+    ${m.totals ? `<div class="small">Arazi − ${esc(m.totals.name)}<br><span class="cut">Kazı ${fmtVol(m.totals.cut)}</span><br><span class="fill">Dolgu ${fmtVol(m.totals.fill)}</span><br>Net ${fmtVol(m.totals.cut - m.totals.fill)}</div>` : ''}`;
+  el.hidden = false;
+}
+function featureVolume(f) {
+  const base = { ...f.volumeBase };
+  if (base.mode === 'surface') {
+    const sf = surfaceById(base.surfaceId);
+    if (!sf) throw new Error('Seçilen yüzey artık yok.');
+    base.sampler = (x, y) => sf.surface.sample(x, y);
+    base.surfaceName = sf.name;
+  }
+  f.volume = computeVolume(f.verts, state.dem, base);
+  return f.volume;
+}
+
+function extractAreas() {
+  const m = state.map.data;
+  if (!m?.diff) return;
+  const sfId = +state.map.mode.split(':')[1];
+  const tol = parseFloat($('mapTol').value) || 0;
+  const rings = extractCutFillAreas(m, tol, Math.max(1, state.dem.cellArea * 16));
+  let n = 0;
+  for (const [kind, list] of Object.entries(rings)) {
+    list.forEach((ring, k) => {
+      const verts = ring.map(([x, y]) => ({ x, y, z: state.dem.sample(x, y) }));
+      if (verts.length < 3) return;
+      const f = new Feature('polygon', verts, {
+        name: `${kind === 'cut' ? 'Kazı' : 'Dolgu'} alanı ${k + 1}`, color: kind === 'cut' ? '#ff5722' : '#2196f3',
+        code: kind === 'cut' ? 'KAZI' : 'DOLGU', volumeBase: { mode: 'surface', surfaceId: sfId },
+      });
+      try { featureVolume(f); } catch { /* hacim sonradan hesaplanabilir */ }
+      addFeature(f); n++;
+    });
+  }
+  toast(`${n} kazı/dolgu alanı oluşturuldu (iç boşluklar dahil edilmez).`);
+}
+
+// ------------------------------------------------------------------ Çizim kılavuzları (yakalama, açı)
+function snapAt(sx, sy, tol = 10) {
+  let best = null, bd = tol;
+  const consider = (p, extra) => {
+    const s = toScreen(p);
+    if (s.behind) return;
+    const d = Math.hypot(s.x - sx, s.y - sy);
+    if (d < bd) { bd = d; best = { x: p.x, y: p.y, z: p.z, snapped: true, ...extra }; }
+  };
+  for (const f of state.features) {
+    if (!f.visible) continue;
+    f.verts.forEach((p, k) => { if (!(state.drag && state.drag.f === f && state.drag.k === k)) consider(p); });
+  }
+  const dv = state.drawing?.verts;
+  if (dv) dv.forEach((p, k) => consider(p, k === 0 && state.drawing.type === 'polygon' ? { snapFirst: true } : {}));
+  return best;
+}
+function guidedPick(e) {
+  const r = canvas.getBoundingClientRect();
+  const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  state.snapHit = null;
+  if (state.snap && (state.tool !== 'nav' || state.drag)) {
+    const s = snapAt(sx, sy);
+    if (s) { state.snapHit = s; return s; }
+  }
+  let p = pick(e.clientX, e.clientY);
+  const v = state.drawing?.verts;
+  if (p && e.shiftKey && v?.length) {
+    const last = v[v.length - 1];
+    const ref = v.length >= 2 ? Math.atan2(last.y - v[v.length - 2].y, last.x - v[v.length - 2].x) : 0;
+    const th = Math.atan2(p.y - last.y, p.x - last.x);
+    const stepA = Math.PI / 4;
+    const a = ref + Math.round((th - ref) / stepA) * stepA;
+    const len = (p.x - last.x) * Math.cos(a) + (p.y - last.y) * Math.sin(a);
+    const x = last.x + len * Math.cos(a), y = last.y + len * Math.sin(a);
+    const z = state.dem.sample(x, y);
+    let rel = ((a - ref) * 180) / Math.PI; rel = ((rel % 360) + 540) % 360 - 180;
+    p = { x, y, z, angle: v.length >= 2 ? Math.abs(rel) : ((a * 180) / Math.PI + 360) % 360 };
+    if (z !== z) return null;
+  }
+  return p;
+}
+
+// ------------------------------------------------------------------ Tasarım
+function runDesign(f, params) {
+  setLoading('Tasarım hesaplanıyor…');
+  setTimeout(() => {
+    try {
+      const p = { ...params, verts: f.verts, name: `${f.name} tasarımı` };
+      const r = gradeDesign(state.dem, p);
+      if (f.design) { const old = surfaceById(f.design.surfaceId); if (old) removeSurface(old); }
+      const sf = addSurface({ name: `${f.name} tasarımı`, kind: 'design', surface: r.surface, source: f });
+      f.designParams = params;
+      f.design = { surfaceId: sf.id, kind: params.kind, cut: r.cut, fill: r.fill, net: r.net, area: r.area, core: r.core, step: r.step, cutSlope: params.cutSlope, fillSlope: params.fillSlope, stale: false };
+      toast(`Tasarım tamamlandı: kazı ${fmtVol(r.cut)}, dolgu ${fmtVol(r.fill)}`);
+      renderProps();
+      showProfile(f);
+    } catch (e) { showError(e); }
+    setLoading(null);
+  }, 20);
+}
+
+// ------------------------------------------------------------------ TIN
+let tinCount = 0;
+function createTinFromFeatures() {
+  if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
+  const pts = [];
+  const boundaryF = state.selected?.type === 'polygon' ? state.selected : null;
+  const spacing = state.dem.res * 2;
+  for (const f of state.features) {
+    if (!f.visible) continue;
+    if (f.type === 'point') pts.push({ ...f.verts[0] });
+    else {
+      // Kırık hat: köşe kotları arasında doğrusal, sık noktalarla
+      const ring = f.type === 'polygon' ? [...f.verts, f.verts[0]] : f.verts;
+      for (let k = 1; k < ring.length; k++) {
+        const a = ring[k - 1], b = ring[k], L = Math.hypot(b.x - a.x, b.y - a.y);
+        const n = Math.min(500, Math.max(1, Math.ceil(L / Math.max(spacing, L / 500))));
+        for (let s = 0; s <= n; s++) { const t = s / n; pts.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }); }
+      }
+    }
+  }
+  if (pts.length < 3) { toast('TIN için görünür nokta / çizgi / alan nesneleri gerekir (en az 3 nokta).', 'error'); return; }
+  try {
+    const tin = new TinSurface(pts, { boundary: boundaryF?.verts || null });
+    addSurface({ name: `TIN ${++tinCount}`, kind: 'tin', surface: tin, boundary: boundaryF?.verts || null });
+    toast(`TIN oluşturuldu: ${tin.pts.length} nokta, ${tin.triangleCount} üçgen${boundaryF ? ` (sınır: ${boundaryF.name})` : ''}.`);
+  } catch (e) { showError(e); }
+}
+function sampleToTin(f, spacing) {
+  if (!(spacing > 0)) return;
+  const b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  for (const p of f.verts) { b.minX = Math.min(b.minX, p.x); b.maxX = Math.max(b.maxX, p.x); b.minY = Math.min(b.minY, p.y); b.maxY = Math.max(b.maxY, p.y); }
+  const count = ((b.maxX - b.minX) / spacing) * ((b.maxY - b.minY) / spacing);
+  if (count > 400000) { toast(`Aralık çok küçük (~${Math.round(count).toLocaleString('tr-TR')} nokta). Daha büyük aralık girin.`, 'error'); return; }
+  const pts = f.verts.map((p) => ({ x: p.x, y: p.y, z: state.dem.sample(p.x, p.y) }));
+  for (let y = b.minY + spacing / 2; y < b.maxY; y += spacing) for (let x = b.minX + spacing / 2; x < b.maxX; x += spacing) {
+    if (!pointInPoly(x, y, f.verts)) continue;
+    const z = state.dem.sample(x, y);
+    if (z === z) pts.push({ x, y, z });
+  }
+  try {
+    const tin = new TinSurface(pts, { boundary: f.verts });
+    addSurface({ name: `${f.name} örnek TIN`, kind: 'tin', surface: tin, boundary: f.verts.map((p) => ({ ...p })) });
+    toast(`Örnekleme: ${tin.pts.length} nokta, ${tin.triangleCount} üçgen.`);
+  } catch (e) { showError(e); }
+}
+function pointInPoly(x, y, verts) {
+  let inside = false;
+  for (let i = 0, j = verts.length - 1; i < verts.length; j = i++) {
+    const a = verts[i], b = verts[j];
+    if ((a.y > y) !== (b.y > y) && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+// ------------------------------------------------------------------ Aralıklı nokta / koordinatla nokta
+function intervalPoints(f, step) {
+  if (!(step > 0)) return;
+  let total = 0;
+  for (let k = 1; k < f.verts.length; k++) total += Math.hypot(f.verts[k].x - f.verts[k - 1].x, f.verts[k].y - f.verts[k - 1].y);
+  const n = Math.floor(total / step) + 1;
+  if (n > 2000) { toast(`${n} nokta çok fazla; aralığı büyütün.`, 'error'); return; }
+  let made = 0, acc = 0, next = 0;
+  for (let k = 1; k < f.verts.length && made < n; k++) {
+    const a = f.verts[k - 1], b = f.verts[k], L = Math.hypot(b.x - a.x, b.y - a.y);
+    while (next <= acc + L + 1e-9 && made < n) {
+      const t = L ? (next - acc) / L : 0;
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+      const z = f.manualZ ? a.z + (b.z - a.z) * t : state.dem.sample(x, y);
+      const pf = new Feature('point', [{ x, y, z }], { name: `${f.name} ${stationText(next)}`, color: f.color, code: f.code });
+      state.features.push(pf); pf.computeStats(state.dem); rebuildFeature(pf);
+      made++; next += step;
+    }
+    acc += L;
+  }
+  renderList(); markDirty();
+  toast(`${made} nokta oluşturuldu.`);
+}
+function addPointByXY() {
+  if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
+  const x = parseFloat($('xyX').value), y = parseFloat($('xyY').value);
+  if (!isFinite(x) || !isFinite(y)) { toast('Geçerli X ve Y girin.', 'error'); return; }
+  const [mx, my] = state.dem.crs.toModel(x, y);
+  const z = state.dem.sample(mx, my);
+  if (z !== z) toast('Nokta DEM kapsamı dışında veya NoData; Z boş kalacak.', 'error');
+  const f = new Feature('point', [{ x: mx, y: my, z }], { name: $('xyName').value || undefined });
+  addFeature(f); select(f);
+}
+
+// ------------------------------------------------------------------ Enkesitler
+let sectionObj = null;
+function openSections(f) {
+  const sp = f.secParams || { interval: 20, half: 25 };
+  const list = crossSections(f.verts, surfaceSamplers(f.color), sp.interval, sp.half, state.dem.res);
+  if (!list.length) return;
+  state.sections = { f, list, idx: 0 };
+  $('secSlider').max = list.length - 1;
+  $('secSlider').value = 0;
+  renderSection();
+}
+function closeSections(redraw = true) {
+  state.sections = null;
+  $('secNav').hidden = true;
+  drawSectionLine();
+  if (redraw && state.selected) showProfile(state.selected);
+}
+function renderSection() {
+  const S = state.sections;
+  if (!S) return;
+  document.body.classList.add('has-profile');
+  $('secNav').hidden = false;
+  const sec = S.list[S.idx];
+  $('secLabel').textContent = `${S.idx + 1}/${S.list.length} · ${stationText(sec.station)}`;
+  chart.setSeries(sec.series, `Enkesit ${stationText(sec.station)} — ${S.f.name}`, { centerLine: true, equalScale: true });
+  drawSectionLine();
+}
+function drawSectionLine() {
+  disposeObject3D(sectionObj);
+  sectionObj = null;
+  const S = state.sections, t = state.terrain;
+  if (!S || !t) return;
+  const sec = S.list[S.idx];
+  const pos = [], v = new THREE.Vector3();
+  for (const p of sec.series[0].pts) {
+    let z = t.meshHeight(p.x, p.y); if (z !== z) continue;
+    pos.push(...t.toScene(p.x, p.y, z + 0.05, v).toArray());
+  }
+  if (pos.length < 6) return;
+  sectionObj = makeLine(pos, 0xffffff, 2.5, true);
+  tempRoot.add(sectionObj);
+}
+async function exportSectionsCSV(f) {
+  const sp = f.secParams;
+  const list = crossSections(f.verts, surfaceSamplers(f.color), sp.interval, sp.half, state.dem.res);
+  const crs = state.dem.crs;
+  // Dünya koordinatına çevir
+  for (const s of list) for (const ser of s.series) for (const p of ser.pts) [p.x, p.y] = crs.toWorld(p.x, p.y);
+  await io.download(`${f.name}_enkesitler.csv`, io.sectionsToCSV(list, stationText), 'text/csv');
+}
+
+// ------------------------------------------------------------------ Ek dışa aktarmalar
+async function exportExtra(kind) {
+  const crs = state.dem.crs;
+  let r;
+  if (kind === 'landxml') {
+    const surfaces = state.surfaces.map((sf) => {
+      const m = sf.kind === 'tin' ? sf.surface.toMesh() : gridToMesh(sf.surface);
+      return { name: sf.name, ...m };
+    });
+    if (!surfaces.length && !state.features.length) { toast('Dışa aktarılacak yüzey veya nesne yok. TIN/tasarım oluşturun.', 'error'); return; }
+    const xml = io.toLandXML({
+      surfaces,
+      points: state.features.filter((f) => f.type === 'point'),
+      lines: state.features.filter((f) => f.type !== 'point'),
+    }, crs, state.projectPath?.split(/[\\/]/).pop() || 'DNM Arazi 3B');
+    r = await io.download('arazi.xml', xml, 'application/xml');
+  } else if (kind === 'contours') {
+    if (!state.contours.on) { $('chkContours').checked = true; state.contours.on = true; updateContours(); }
+    const lines = contourLinesForExport();
+    if (!lines.length) { toast('Eş yükselti eğrisi yok.', 'error'); return; }
+    r = await io.download(`esyukselti_${state.contours.used}m.dxf`, io.contoursToDXF(lines, crs), 'application/dxf');
+  } else if (kind === 'report') {
+    const html = buildReport({ dem: state.dem, ortho: state.ortho, features: state.features, surfaces: state.surfaces, projectName: state.projectPath?.split(/[\\/]/).pop() || 'Adsız proje' });
+    r = await io.download('olcum_raporu.html', html, 'text/html');
+  }
+  if (r && r !== 'saved' && r !== 'declined') toast('Dosya kaydedilemedi: ' + r, 'error');
+}
+
+// ------------------------------------------------------------------ Proje: yüzeyleri geri yükle
+async function restoreSurfaces(project, crs) {
+  const toModel = ([x, y, z]) => { const [mx, my] = crs.toModel(x, y); return { x: mx, y: my, z: z ?? NaN }; };
+  for (const it of project.surfaces || []) {
+    try {
+      if (it.kind === 'dem') {
+        if (window.desktop && it.path) {
+          const r = await window.desktop.readFile(it.path);
+          const sf = await loadCompareDem(new File([r.data], r.name));
+          if (sf) { sf.path = it.path; sf.name = it.name; sf.color = it.color; sf.showMesh = !!it.showMesh; buildSurfaceObj(sf); }
+        } else toast(`Karşılaştırma DEM'i yeniden açılmalı: ${it.name}`, 'error');
+      } else if (it.kind === 'tin') {
+        const boundary = it.boundary ? it.boundary.map(toModel) : null;
+        const tin = new TinSurface(it.points.map(toModel), { boundary });
+        const sf = addSurface({ name: it.name, kind: 'tin', surface: tin, color: it.color, showMesh: it.showMesh, boundary });
+        tinCount++;
+        void sf;
+      } else if (it.kind === 'design') {
+        const f = state.features[it.featureIndex];
+        if (f?.designParams) {
+          const r = gradeDesign(state.dem, { ...f.designParams, verts: f.verts, name: it.name });
+          const sf = addSurface({ name: it.name, kind: 'design', surface: r.surface, source: f, color: it.color, showMesh: it.showMesh });
+          f.design = { surfaceId: sf.id, kind: f.designParams.kind, cut: r.cut, fill: r.fill, net: r.net, area: r.area, core: r.core, step: r.step, cutSlope: f.designParams.cutSlope, fillSlope: f.designParams.fillSlope };
+        }
+      }
+    } catch (e) { console.error(e); toast(`Yüzey yüklenemedi: ${it.name} (${e.message})`, 'error'); }
+  }
+}
+
+// ------------------------------------------------------------------ Analiz paneli bağlantıları
+$('chkContours').addEventListener('change', (e) => { state.contours.on = e.target.checked; updateContours(); markDirty(); });
+$('ctInterval').addEventListener('change', (e) => { const v = parseFloat(e.target.value); state.contours.interval = v > 0 ? v : null; updateContours(); markDirty(); });
+$('btnContourDxf').onclick = () => state.dem ? exportExtra('contours') : toast('Önce bir DEM yükleyin.', 'error');
+$('mapMode').addEventListener('change', (e) => setMap(e.target.value));
+$('mapTol').addEventListener('change', () => reapplyMap());
+$('btnExtract').onclick = extractAreas;
+$('btnCompare').onclick = () => (state.dem ? $('fileCompare').click() : toast('Önce ana DEM\'i yükleyin.', 'error'));
+$('fileCompare').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) loadCompareDem(f); };
+$('btnTin').onclick = createTinFromFeatures;
+$('btnReport').onclick = () => (state.dem ? exportExtra('report') : toast('Önce bir DEM yükleyin.', 'error'));
+$('chkSnap').addEventListener('change', (e) => { state.snap = e.target.checked; });
+$('btnAddXY').onclick = () => { $('xyForm').hidden = !$('xyForm').hidden; };
+$('xyAdd').onclick = addPointByXY;
+$('secPrev').onclick = () => { const S = state.sections; if (S && S.idx > 0) { S.idx--; $('secSlider').value = S.idx; renderSection(); } };
+$('secNext').onclick = () => { const S = state.sections; if (S && S.idx < S.list.length - 1) { S.idx++; $('secSlider').value = S.idx; renderSection(); } };
+$('secSlider').addEventListener('input', (e) => { const S = state.sections; if (S) { S.idx = +e.target.value; renderSection(); } });
+$('secBack').onclick = () => closeSections();
+renderSurfaces();
+
 // ------------------------------------------------------------------ Proje (.dnm)
 function markDirty() {
   if (!state.dirty) { state.dirty = true; updateTitle(); }
@@ -766,9 +1464,23 @@ function projectData() {
       exag: state.exag, style: $('style').value, detail: state.detail, labels: state.showLabels,
       target: tr ? tr.fromScene(t) : null, camera: tr ? tr.fromScene(c) : null,
     },
+    contours: { on: state.contours.on, interval: state.contours.interval },
+    map: state.map.mode ? {
+      mode: state.map.mode.startsWith('cutfill:') ? 'cutfill' : state.map.mode,
+      surface: state.map.mode.startsWith('cutfill:') ? state.surfaces.findIndex((x) => x.id === +state.map.mode.split(':')[1]) : -1,
+      tol: parseFloat($('mapTol').value) || 0,
+    } : null,
     features: state.features.map((f) => ({
       type: f.type, name: f.name, color: f.color, code: f.code, visible: f.visible,
-      volumeBase: f.volumeBase, volume: f.volume, verts: f.verts.map(w),
+      volumeBase: { ...f.volumeBase, sampler: undefined }, volume: f.volume, verts: f.verts.map(w),
+      manualZ: !!f.manualZ, designParams: f.designParams || null,
+    })),
+    surfaces: state.surfaces.map((sf) => ({
+      kind: sf.kind, name: sf.name, color: sf.color, showMesh: sf.showMesh,
+      path: sf.path || null,
+      points: sf.kind === 'tin' ? sf.surface.pts.map(w) : undefined,
+      boundary: sf.kind === 'tin' && sf.boundary ? sf.boundary.map(w) : undefined,
+      featureIndex: sf.kind === 'design' ? state.features.indexOf(sf.source) : undefined,
     })),
   };
 }
@@ -825,9 +1537,11 @@ async function openProjectFromText(text) {
 
 async function restoreProject(project, getDem, getOrtho) {
   if (project.format !== 'dnm-arazi3b') throw new Error('Geçerli bir DNM proje dosyası değil.');
-  // Mevcut nesneleri temizle
+  // Mevcut nesneleri ve yüzeyleri temizle
   for (const f of state.features) disposeObject3D(f.object3d);
   state.features = [];
+  for (const sf of [...state.surfaces]) removeSurface(sf);
+  setMap('');
   select(null);
   const v = project.view || {};
   if (v.detail) { state.detail = v.detail; $('detail').value = String(v.detail); }
@@ -849,7 +1563,23 @@ async function restoreProject(project, getDem, getOrtho) {
     const f = new Feature(it.type, verts, { name: it.name, color: it.color, code: it.code, volumeBase: it.volumeBase });
     f.visible = it.visible !== false;
     f.volume = it.volume || null;
+    f.manualZ = !!it.manualZ;
+    f.designParams = it.designParams || null;
     addFeature(f);
+  }
+  await restoreSurfaces(project, crs);
+  if (project.contours) {
+    state.contours.interval = project.contours.interval || null;
+    $('ctInterval').value = state.contours.interval || '';
+    $('chkContours').checked = !!project.contours.on;
+    state.contours.on = !!project.contours.on;
+    updateContours();
+  }
+  if (project.map?.mode) {
+    const pm = project.map;
+    const mode = pm.mode === 'cutfill' ? (state.surfaces[pm.surface] ? `cutfill:${state.surfaces[pm.surface].id}` : '') : pm.mode;
+    if (pm.tol !== undefined) $('mapTol').value = pm.tol;
+    if (mode) { $('mapMode').value = mode; setMap(mode); }
   }
   const tr = state.terrain;
   if (tr && v.target && v.camera) {
@@ -879,6 +1609,11 @@ window.desktop?.onMenu((cmd, arg) => {
     case 'tool': setTool(arg); break;
     case 'fit': fitView(); break;
     case 'top': topView(); break;
+    case 'contours': $('chkContours').checked = !$('chkContours').checked; $('chkContours').dispatchEvent(new Event('change')); break;
+    case 'snap': $('chkSnap').checked = !$('chkSnap').checked; state.snap = $('chkSnap').checked; break;
+    case 'tin': createTinFromFeatures(); break;
+    case 'compare': $('fileCompare').click(); break;
+    case 'map': $('mapMode').value = arg; setMap(arg); break;
   }
 });
 window.addEventListener('keydown', (e) => {
@@ -925,4 +1660,4 @@ setTool('nav');
 updateTitle();
 if (window.desktop) document.body.classList.add('desktop');
 // Geliştirme/test için
-window.__app = { state, saveProject, projectData, loadDemo, setTool, camera, controls, pick, finishDrawing, addVertex, select, computeVolume };
+window.__app = { state, saveProject, setMap, createTinFromFeatures, runDesign, openSections, updateContours, addSurface, surfaceById, projectData, loadDemo, setTool, camera, controls, pick, finishDrawing, addVertex, select, computeVolume };

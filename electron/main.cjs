@@ -58,6 +58,10 @@ function buildMenu() {
             { label: 'GeoJSON…', click: () => send('export', 'geojson') },
             { label: 'CSV (koordinatlar)…', click: () => send('export', 'csv') },
             { label: 'DXF (3B)…', accelerator: 'CmdOrCtrl+E', click: () => send('export', 'dxf') },
+            { type: 'separator' },
+            { label: 'LandXML (yüzeyler + nesneler)…', click: () => send('export', 'landxml') },
+            { label: 'Eş yükselti eğrileri (DXF)…', click: () => send('export', 'contours') },
+            { label: 'Ölçüm raporu (HTML)…', accelerator: 'CmdOrCtrl+R', click: () => send('export', 'report') },
           ],
         },
         { type: 'separator' },
@@ -79,6 +83,20 @@ function buildMenu() {
         { label: 'Nokta Oku', accelerator: 'P', registerAccelerator: false, click: () => send('tool', 'point') },
         { label: 'Çoklu Çizgi', accelerator: 'L', registerAccelerator: false, click: () => send('tool', 'polyline') },
         { label: 'Kapalı Alan', accelerator: 'A', registerAccelerator: false, click: () => send('tool', 'polygon') },
+      ],
+    },
+    {
+      label: 'Analiz',
+      submenu: [
+        { label: 'Eş yükselti eğrileri', accelerator: 'C', registerAccelerator: false, click: () => send('contours') },
+        { label: 'Köşelere yakala', accelerator: 'S', registerAccelerator: false, click: () => send('snap') },
+        { type: 'separator' },
+        { label: 'Karşılaştırma DEM\'i ekle…', click: () => send('compare') },
+        { label: 'Nesnelerden TIN oluştur', click: () => send('tin') },
+        { type: 'separator' },
+        { label: 'Harita: yok', click: () => send('map', '') },
+        { label: 'Harita: yükseklik', click: () => send('map', 'elev') },
+        { label: 'Harita: eğim', click: () => send('map', 'slope') },
       ],
     },
     {
@@ -146,6 +164,8 @@ const FILTERS = {
   csv: [{ name: 'CSV', extensions: ['csv', 'txt'] }],
   dxf: [{ name: 'DXF', extensions: ['dxf'] }],
   dnm: [{ name: 'DNM Projesi', extensions: ['dnm'] }],
+  xml: [{ name: 'LandXML', extensions: ['xml'] }],
+  html: [{ name: 'HTML raporu', extensions: ['html', 'htm'] }],
 };
 const extOf = (name) => (path.extname(name).slice(1).toLowerCase() || 'txt');
 

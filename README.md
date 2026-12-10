@@ -15,6 +15,11 @@ dosyalar hiçbir sunucuya yüklenmez.
   - Dosyaları görünüme sürükle-bırak: DEM ve ortofoto otomatik ayırt edilir.
 - **3B görüntüleme**: dikey abartı, ortofoto / gölgeli ortofoto / yükseklik renkleri / gri gölge,
   tel kafes, ağ çözünürlüğü, kuzey oku, üstten görünüm.
+  - **Özgün çözünürlükte yakınlaştırma**: büyük ortofotolarda ana doku küçültülür; yaklaştıkça görünen
+    bölge ortofotonun özgün çözünürlüğünde (GeoTIFF önizleme seviyeleri / pencereli okuma, JPG kırpma)
+    yeniden okunur. Durum çubuğu o anki cm/piksel değerini gösterir.
+  - **Dik duvarlarda doğru giydirme**: bina, istinat duvarı, şev gibi ani yükselmelerde doku
+    yukarıdan aşağıya esnetilir (duvar yüzü zemin rengiyle değil üst kenarın rengiyle kaplanır).
 - **Nokta okuma**: tıklanan yerin X, Y, Z değeri (tam çözünürlüklü DEM'den çift doğrusal enterpolasyon).
 - **Çoklu çizgi**: 2B uzunluk, 3B uzunluk, arazi yüzeyi boyunca uzunluk, ΔZ, ortalama/maksimum eğim,
   toplam çıkış/iniş ve **boy kesit (profil) grafiği** (grafik üzerinde gezinince 3B'de konum gösterilir).
@@ -23,8 +28,28 @@ dosyalar hiçbir sunucuya yüklenmez.
   - Sınırdan üçgenlenmiş yüzey (stok yığını için)
   - Sınırın en düşük / en yüksek / ortalama kotu
   - Sabit kot (kazı çukuru, tesviye kotu için)
+  - Herhangi bir yüzey (karşılaştırma DEM'i, TIN, tasarım yüzeyi) — iki tarih arası değişim
+  - Yoğunluk girilirse **tonaj**
+- **Analiz**
+  - **Eş yükselti eğrileri** (otomatik/elle aralık, ana eğriler vurgulu) ve DXF olarak dışa aktarma
+  - **Tematik haritalar**: kot renkleri, eğim (°), **kazı/dolgu haritası** (arazi − seçili yüzey,
+    toleranslı, lejantta toplam kazı/dolgu); kazı ve dolgu bölgelerini **alan nesnesi olarak çıkarma**
+    (hacimleri otomatik hesaplanır)
+  - **Yüzeyler**: başka tarihli / tasarım DEM'i yükleme, görünür nesnelerden **TIN** (kırık hatlar
+    çizgi ve alan kenarlarından; seçili alan sınır olur), alan içinden aralıklı örnekleyerek TIN
+  - **Enkesitler**: çizgi boyunca belirli aralıkta, tüm yüzeyleri gösteren enkesitler, gezinme ve CSV
+  - **Çoklu yüzey boy profili** (arazi + tüm yüzeyler, aradaki kazı/dolgu renkli)
+- **Tasarım**
+  - **Platform / gölet**: alan sınırı sabit kotta veya köşe kotlarından eğimli taban; kazı ve dolgu
+    şevleri (Y:D) araziyle kesişene kadar; kazı/dolgu hacmi ve tasarım yüzeyi
+  - **Yol / kanal**: çizgi merkezli, genişlik + şevler; boyuna eğim uygulama
+  - Köşe kotlarını tablo üzerinden elle düzenleme
+- **Çizim kılavuzları**: köşelere yakalama (S), Shift ile 45°/90° açı kılavuzu, çizgi boyunca aralıklı
+  nokta, koordinatla nokta ekleme.
 - **Düzenleme**: seçili nesnenin köşelerini sürükleyerek taşıma, sağ tıkla köşe silme, ad / kod / renk.
-- **Dışa aktarma**: GeoJSON (ölçüm değerleriyle), CSV (ad;tip;kod;sıra;X;Y;Z), DXF R12 (3B polyline, katmanlı).
+- **Dışa aktarma**: GeoJSON (ölçüm değerleriyle), CSV (ad;tip;kod;sıra;X;Y;Z), DXF R12 (3B polyline, katmanlı),
+  **LandXML 1.2** (yüzeyler TIN olarak + noktalar + çizgiler; makine kontrolü / CAD için),
+  eş yükselti DXF, enkesit CSV ve yazdırılabilir **HTML ölçüm raporu**.
 - **İçe aktarma**: GeoJSON ve CSV/TXT nokta listesi (`ad,X,Y[,Z]` — Z yoksa DEM'den okunur).
 
 ## Masaüstü uygulaması (Windows / macOS / Linux)
@@ -112,7 +137,13 @@ src/terrain.js   3B arazi ağı, ortofoto dokusu, ışın-arazi kesişimi
 src/measure.js   Uzunluk, alan, yüzey alanı, hacim, profil
 src/objects.js   Nokta / çizgi / alan nesneleri ve 3B görselleri
 src/profile.js   Profil grafiği
-src/io.js        GeoJSON, CSV, DXF dışa/içe aktarma
+src/io.js        GeoJSON, CSV, DXF, LandXML dışa/içe aktarma
+src/contours.js  Eş yükselti eğrileri (marching squares), maske sınırları
+src/surfaces.js  TIN yüzeyi, yüzey ağları
+src/design.js    Platform / yol tasarımı (şevli), kazı-dolgu
+src/sections.js  Enkesitler, çoklu yüzey profili
+src/maps.js      Kazı/dolgu, eğim, kot haritaları
+src/report.js    HTML ölçüm raporu
 src/main.js      Arayüz, araçlar, proje kaydet/aç, olaylar
 electron/        Masaüstü: ana süreç (menü, diyaloglar, proje dosyaları) ve preload köprüsü
 build/icon.png   Uygulama simgesi
@@ -121,4 +152,5 @@ build/icon.png   Uygulama simgesi
 ## Bilinen sınırlar
 
 - DEM ve ortofoto aynı koordinat sisteminde olmalıdır (yeniden projeksiyon yapılmaz).
-- Çok büyük ortofotolar en fazla ~32 MP dokuya küçültülür (yakın planda ayrıntı kaybı olabilir).
+- Görsel arazi ağı büyük DEM'lerde seyreltilir (ölçümler her zaman tam çözünürlüklü DEM'den yapılır).
+- Nokta bulutu (LAS/LAZ), yeniden projeksiyon ve bitki örtüsü filtreleme (DSM → DTM) henüz yok.

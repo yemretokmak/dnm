@@ -27,6 +27,7 @@
   },
   "homepage": "https://github.com/yemretokmak/dnm#readme",
   "devDependencies": {
+    "delaunator": "^5.1.0",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "geotiff": "^3.0.5",
