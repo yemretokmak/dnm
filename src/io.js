@@ -5,6 +5,10 @@ try { window.claude?.use?.('downloads').then((d) => { platformDownloads = d; }).
 const ALLOWED = /\.(json|csv|txt)$/i;
 
 export async function download(name, text, mime = 'text/plain') {
+  if (window.desktop) {
+    const saved = await window.desktop.saveFile(name, text);
+    return saved ? 'saved' : 'declined';
+  }
   if (platformDownloads) {
     const fname = ALLOWED.test(name) ? name : name.replace(/\.geojson$/i, '.json').replace(/\.dxf$/i, '.dxf.txt');
     try { await platformDownloads.save({ filename: fname, data: text }); return 'saved'; }

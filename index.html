@@ -12,6 +12,8 @@
     <div class="brand">DNM <span>Arazi 3B</span></div>
 
     <div class="group">
+      <button id="btnOpenProject" title="Proje aç (.dnm)">📂 Proje</button>
+      <button id="btnSaveProject" title="Projeyi kaydet (Ctrl+S)">💾 Kaydet</button>
       <button id="btnOpenDem" title="DEM (GeoTIFF) aç">⛰ DEM Aç</button>
       <button id="btnOpenOrtho" title="Ortofoto aç (GeoTIFF veya JPG/PNG + world dosyası)">🖼 Ortofoto Aç</button>
       <button id="btnDemo" title="Sentetik demo verisi yükle">Demo</button>
@@ -116,6 +118,7 @@
 
   <input id="fileDem" type="file" accept=".tif,.tiff" hidden />
   <input id="fileOrtho" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png,.webp,.jgw,.pgw,.tfw,.wld" multiple hidden />
+  <input id="fileProject" type="file" accept=".dnm,.json" hidden />
   <input id="fileImport" type="file" accept=".geojson,.json,.csv,.txt" hidden />
 
   <script type="module" src="/src/main.js"></script>

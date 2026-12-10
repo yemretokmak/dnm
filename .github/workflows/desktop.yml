@@ -1,0 +1,82 @@
+name: Masaüstü paketleri
+
+# Her push'ta Windows paketi derlenir.
+# "v*" etiketi (ör. v1.0.0) gönderildiğinde ya da elle çalıştırıldığında
+# Windows + macOS + Linux paketleri derlenir; etiketlerde GitHub Release'e eklenir.
+on:
+  push:
+    branches: ['main', 'claude/**']
+    tags: ['v*']
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.set.outputs.os }}
+    steps:
+      - id: set
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo 'os=["windows-latest","macos-latest","ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'os=["windows-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.matrix.outputs.os) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Arayüzü derle
+        run: npm run build
+
+      - name: Windows paketi
+        if: runner.os == 'Windows'
+        run: npx electron-builder --win --publish never
+
+      - name: macOS paketi
+        if: runner.os == 'macOS'
+        run: npx electron-builder --mac --publish never
+
+      - name: Linux paketi
+        if: runner.os == 'Linux'
+        run: npx electron-builder --linux --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DNM-Arazi-3B-${{ runner.os }}
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.AppImage
+            release/*.deb
+          if-no-files-found: error
+
+      - name: Sürüme ekle
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.exe
+            release/*.dmg
+            release/*.AppImage
+            release/*.deb

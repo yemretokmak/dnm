@@ -18,12 +18,20 @@ const state = {
   tool: 'nav', drawing: null,
   showLabels: true, style: 'ortho', detail: 1024, exag: 1,
   drag: null, hoverPoint: null,
+  // Masaüstü: yüklü veri dosyalarının yolları ve proje durumu
+  demSource: null, orthoSource: null, projectPath: null, dirty: false,
 };
 
 // ------------------------------------------------------------------ Sahne
 const viewport = $('viewport');
 const canvas = $('canvas3d');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+} catch (e) {
+  $('welcome').innerHTML = '<h1>3B grafik başlatılamadı</h1><p>Bu bilgisayarda WebGL kullanılamıyor. Ekran kartı sürücüsünü güncelleyin; uzak masaüstü veya sanal makinedeyseniz donanım hızlandırmayı açın.</p>';
+  throw e;
+}
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const labelRenderer = new CSS2DRenderer({ element: $('labels') });
@@ -116,17 +124,23 @@ function showError(e) {
   toast('Hata: ' + (e?.message || e), 'error');
 }
 
-async function loadDemFile(file) {
+const filePath = (f) => window.desktop?.pathForFile(f) || f.path || null;
+
+async function loadDemFile(file, { refit = true } = {}) {
   try {
     setLoading(`DEM okunuyor: ${file.name}`);
     const dem = await loadDEM(file);
     const keepOrtho = state.ortho && state.dem && state.dem.crs.label === dem.crs.label ? state.ortho : null;
-    applyData(dem, keepOrtho, true);
+    if (!keepOrtho) state.orthoSource = null;
+    state.demSource = { name: file.name, path: filePath(file) };
+    applyData(dem, keepOrtho, refit);
+    markDirty();
   } catch (e) { showError(e); }
   setLoading(null);
 }
 
-async function loadOrthoFiles(files) {
+async function loadOrthoFiles(fileList) {
+  const files = Array.from(fileList); // FileList, input temizlenince boşalır
   if (!state.dem) { toast('Önce bir DEM yükleyin.', 'error'); return; }
   try {
     setLoading('Ortofoto okunuyor…');
@@ -140,21 +154,29 @@ async function loadOrthoFiles(files) {
       if (!(await confirmDialog('Ortofoto ile DEM kapsamları çakışmıyor (farklı koordinat sistemi olabilir). Ortofoto DEM kapsamına gerilsin mi?'))) return;
     }
     if (!overlap) ortho.bounds = { ...b };
+    state.orthoSource = { name: ortho.name, paths: files.map(filePath).filter(Boolean) };
     applyData(state.dem, ortho, false);
     $('style').value = 'ortho';
     setStyle('ortho');
+    markDirty();
   } catch (e) { showError(e); }
   setLoading(null);
 }
 
+let resolveDemo = null;
 function loadDemo() {
   setLoading('Demo verisi oluşturuluyor…');
   setTimeout(() => {
     try {
       const { dem, ortho } = createDemoData();
+      state.demSource = { name: dem.name, demo: true };
+      state.orthoSource = { name: ortho.name, demo: true };
       applyData(dem, ortho, true);
+      markDirty();
     } catch (e) { showError(e); }
     setLoading(null);
+    resolveDemo?.();
+    resolveDemo = null;
   }, 30);
 }
 
@@ -334,12 +356,14 @@ function updatePreview() {
 
 // ------------------------------------------------------------------ Nesne yönetimi
 function addFeature(f) {
+  markDirty();
   state.features.push(f);
   f.computeStats(state.dem);
   rebuildFeature(f);
   renderList();
 }
 function removeFeature(f) {
+  markDirty();
   disposeObject3D(f.object3d);
   state.features = state.features.filter((x) => x !== f);
   if (state.selected === f) select(null);
@@ -449,6 +473,7 @@ function renderProps() {
   body += `<div class="row"><button id="pZoom">Yakınlaş</button><button id="pDel" class="danger">Sil</button></div>`;
   el.innerHTML = body;
 
+  el.querySelectorAll('input, select').forEach((i) => i.addEventListener('input', markDirty));
   $('pName').addEventListener('input', (e) => { f.name = e.target.value; renderListDebounced(); rebuildFeatureDebounced(f); });
   $('pCode').addEventListener('input', (e) => { f.code = e.target.value; });
   $('pColor').addEventListener('input', (e) => { f.color = e.target.value; rebuildFeature(f); renderList(); showProfile(f); });
@@ -571,6 +596,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (state.drag) {
     const f = state.drag.f;
     state.drag = null;
+    markDirty();
     controls.enabled = true;
     canvas.releasePointerCapture?.(e.pointerId);
     renderProps(); showProfile(f); renderList();
@@ -590,7 +616,7 @@ canvas.addEventListener('pointerup', (e) => {
     // Sağ tık seçili nesnenin köşesine: köşeyi sil
     const f = state.selected, k = handleAt(f, sx, sy);
     if (f && k >= 0 && f.verts.length > (f.type === 'polygon' ? 3 : f.type === 'polyline' ? 2 : 1)) {
-      f.verts.splice(k, 1); f.volume = null; f.computeStats(state.dem); rebuildFeature(f); renderProps(); showProfile(f);
+      f.verts.splice(k, 1); f.volume = null; markDirty(); f.computeStats(state.dem); rebuildFeature(f); renderProps(); showProfile(f);
     }
     return;
   }
@@ -713,6 +739,152 @@ async function importFile(file) {
   } catch (e) { showError(e); }
 }
 
+// ------------------------------------------------------------------ Proje (.dnm)
+function markDirty() {
+  if (!state.dirty) { state.dirty = true; updateTitle(); }
+}
+function updateTitle() {
+  const name = state.projectPath ? state.projectPath.split(/[\\/]/).pop() : 'Adsız proje';
+  const t = `${state.dirty ? '• ' : ''}${name} — DNM Arazi 3B`;
+  document.title = t;
+  window.desktop?.setTitle(t);
+}
+window.addEventListener('beforeunload', (e) => {
+  if (state.dirty && state.features.length) { e.preventDefault(); e.returnValue = ''; }
+});
+
+function projectData() {
+  const crs = state.dem?.crs;
+  const w = (p) => { const [x, y] = crs ? crs.toWorld(p.x, p.y) : [p.x, p.y]; return [x, y, p.z === p.z ? p.z : null]; };
+  const t = controls.target, c = camera.position, tr = state.terrain;
+  return {
+    format: 'dnm-arazi3b', version: 1, savedAt: new Date().toISOString(),
+    crs: crs?.label || null,
+    dem: state.demSource,
+    ortho: state.orthoSource,
+    view: {
+      exag: state.exag, style: $('style').value, detail: state.detail, labels: state.showLabels,
+      target: tr ? tr.fromScene(t) : null, camera: tr ? tr.fromScene(c) : null,
+    },
+    features: state.features.map((f) => ({
+      type: f.type, name: f.name, color: f.color, code: f.code, visible: f.visible,
+      volumeBase: f.volumeBase, volume: f.volume, verts: f.verts.map(w),
+    })),
+  };
+}
+
+async function saveProject(saveAs = false) {
+  if (!state.dem) { toast('Kaydedilecek veri yok.', 'error'); return; }
+  const data = projectData();
+  if (window.desktop) {
+    const p = await window.desktop.saveProject(data, saveAs ? null : state.projectPath);
+    if (!p) return;
+    state.projectPath = p;
+  } else {
+    const r = await io.download('proje.dnm', JSON.stringify(data, null, 1), 'application/json');
+    if (r !== 'saved') return;
+  }
+  state.dirty = false;
+  updateTitle();
+  toast('Proje kaydedildi.');
+}
+
+async function openProjectFromDesktop(path) {
+  if (!window.desktop) return;
+  if (!path) path = await window.desktop.openProjectDialog();
+  if (!path) return;
+  if (state.dirty && state.features.length && !(await confirmDialog('Kaydedilmemiş değişiklikler kaybolacak. Devam edilsin mi?'))) return;
+  try {
+    setLoading('Proje açılıyor…');
+    const { project, missing } = await window.desktop.loadProject(path);
+    const toFile = async (p) => { const r = await window.desktop.readFile(p); return new File([r.data], r.name); };
+    await restoreProject(project, async (src) => {
+      if (src?.demo) return 'demo';
+      return src?.path ? toFile(src.path) : null;
+    }, async (src) => (src?.paths?.length ? Promise.all(src.paths.map(toFile)) : null));
+    // Dosyalardan okunan yolları koru
+    if (project.dem?.path) state.demSource = { name: project.dem.name, path: project.dem.path };
+    if (project.ortho?.paths?.length) state.orthoSource = { name: project.ortho.name, paths: project.ortho.paths };
+    state.projectPath = path;
+    state.dirty = false;
+    updateTitle();
+    if (missing.length) toast('Bulunamayan dosyalar: ' + missing.join(', ') + ' — DEM / ortofotoyu yeniden açın.', 'error');
+  } catch (e) { showError(e); }
+  setLoading(null);
+}
+
+async function openProjectFromText(text) {
+  try {
+    const project = JSON.parse(text);
+    await restoreProject(project, async (src) => (src?.demo ? 'demo' : null), async () => null);
+    state.dirty = false;
+    updateTitle();
+    if (!project.dem?.demo && !state.dem) toast('Projedeki nesneleri görmek için önce DEM\'i açın, sonra projeyi yeniden yükleyin.', 'error');
+  } catch (e) { showError(e); }
+}
+
+async function restoreProject(project, getDem, getOrtho) {
+  if (project.format !== 'dnm-arazi3b') throw new Error('Geçerli bir DNM proje dosyası değil.');
+  // Mevcut nesneleri temizle
+  for (const f of state.features) disposeObject3D(f.object3d);
+  state.features = [];
+  select(null);
+  const v = project.view || {};
+  if (v.detail) { state.detail = v.detail; $('detail').value = String(v.detail); }
+  if (v.exag) { state.exag = v.exag; $('exag').value = v.exag; $('exagVal').textContent = v.exag.toFixed(1) + '×'; }
+  if (typeof v.labels === 'boolean') { state.showLabels = v.labels; $('chkLabels').checked = v.labels; }
+  const dem = await getDem(project.dem);
+  if (dem === 'demo') await new Promise((res) => { resolveDemo = res; loadDemo(); });
+  else if (dem) await loadDemFile(dem, { refit: true });
+  const orthoFiles = project.dem?.demo ? null : await getOrtho(project.ortho);
+  if (orthoFiles) await loadOrthoFiles(orthoFiles);
+  if (v.style) { $('style').value = v.style; setStyle(v.style); }
+  if (!state.dem) return;
+  const crs = state.dem.crs;
+  for (const it of project.features || []) {
+    const verts = it.verts.map(([x, y, z]) => {
+      const [mx, my] = crs.toModel(x, y);
+      return { x: mx, y: my, z: z ?? state.dem.sample(mx, my) };
+    });
+    const f = new Feature(it.type, verts, { name: it.name, color: it.color, code: it.code, volumeBase: it.volumeBase });
+    f.visible = it.visible !== false;
+    f.volume = it.volume || null;
+    addFeature(f);
+  }
+  const tr = state.terrain;
+  if (tr && v.target && v.camera) {
+    tr.toScene(v.target.x, v.target.y, v.target.z, controls.target);
+    tr.toScene(v.camera.x, v.camera.y, v.camera.z, camera.position);
+    controls.update();
+  }
+  renderList();
+}
+
+$('btnSaveProject').onclick = () => saveProject(false);
+$('btnOpenProject').onclick = () => (window.desktop ? openProjectFromDesktop() : $('fileProject').click());
+$('fileProject').onchange = async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openProjectFromText(await f.text()); };
+
+// Masaüstü menü komutları
+window.desktop?.onMenu((cmd, arg) => {
+  switch (cmd) {
+    case 'open-project': openProjectFromDesktop(); break;
+    case 'open-project-path': openProjectFromDesktop(arg); break;
+    case 'save-project': saveProject(false); break;
+    case 'save-project-as': saveProject(true); break;
+    case 'open-dem': $('fileDem').click(); break;
+    case 'open-ortho': $('fileOrtho').click(); break;
+    case 'demo': loadDemo(); break;
+    case 'import': $('fileImport').click(); break;
+    case 'export': document.querySelector(`[data-export=${arg}]`)?.click(); break;
+    case 'tool': setTool(arg); break;
+    case 'fit': fitView(); break;
+    case 'top': topView(); break;
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if (!window.desktop && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveProject(e.shiftKey); }
+});
+
 // ------------------------------------------------------------------ Sürükle-bırak
 viewport.addEventListener('dragover', (e) => { e.preventDefault(); viewport.classList.add('dragover'); });
 viewport.addEventListener('dragleave', () => viewport.classList.remove('dragover'));
@@ -731,6 +903,11 @@ viewport.addEventListener('drop', async (e) => {
         const bits = img.getBitsPerSample(0);
         if (spp === 1 && (fmtv === 3 || bits >= 16)) dems.push(f); else orthos.push(f);
       } catch { orthos.push(f); }
+    } else if (/\.dnm$/i.test(f.name)) {
+      setLoading(null);
+      const p = filePath(f);
+      if (window.desktop && p) await openProjectFromDesktop(p); else await openProjectFromText(await f.text());
+      return;
     } else if (/\.(geo)?json$|\.csv$|\.txt$/i.test(f.name)) imports.push(f);
     else orthos.push(f);
   }
@@ -745,5 +922,7 @@ $('dbFinish').onclick = finishDrawing;
 $('dbCancel').onclick = cancelDrawing;
 
 setTool('nav');
+updateTitle();
+if (window.desktop) document.body.classList.add('desktop');
 // Geliştirme/test için
-window.__app = { state, loadDemo, setTool, camera, controls, pick, finishDrawing, addVertex, select, computeVolume };
+window.__app = { state, saveProject, projectData, loadDemo, setTool, camera, controls, pick, finishDrawing, addVertex, select, computeVolume };

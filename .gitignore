@@ -184,3 +184,4 @@ FakesAssemblies/
 
 # Vite derleme çıktısı
 dist/
+release/

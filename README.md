@@ -27,7 +27,43 @@ dosyalar hiçbir sunucuya yüklenmez.
 - **Dışa aktarma**: GeoJSON (ölçüm değerleriyle), CSV (ad;tip;kod;sıra;X;Y;Z), DXF R12 (3B polyline, katmanlı).
 - **İçe aktarma**: GeoJSON ve CSV/TXT nokta listesi (`ad,X,Y[,Z]` — Z yoksa DEM'den okunur).
 
-## Kurulum ve çalıştırma
+## Masaüstü uygulaması (Windows / macOS / Linux)
+
+Uygulama Electron ile masaüstü programı olarak da çalışır. Web sürümüne ek olarak:
+
+- Türkçe yerel menüler (Dosya, Düzen, Araçlar, Görünüm, Yardım) ve klavye kısayolları
+- **Proje dosyası (`.dnm`)**: DEM ve ortofoto yolları, tüm çizimler, hacim sonuçları ve kamera görünümü kaydedilir.
+  Veri dosyalarının yolu proje dosyasına göre göreli olarak da saklanır; klasörü taşısanız da proje açılır.
+  `.dnm` dosyasına çift tıklayınca program açılır.
+- Dışa aktarımda yerel "Farklı kaydet" penceresi
+- Kaydedilmemiş değişiklik varken kapatırken uyarı
+
+### Hazır paketleri indirme
+
+Her push'ta GitHub Actions Windows paketlerini derler: depoda **Actions → Masaüstü paketleri** →
+son çalıştırma → **Artifacts** bölümünden `DNM-Arazi-3B-Windows` indirilir. İçinde:
+
+- `DNM-Arazi-3B-<sürüm>-kurulum.exe` — kurulum sihirbazı (kurulum klasörü seçilebilir, masaüstü kısayolu)
+- `DNM-Arazi-3B-<sürüm>-tasinabilir.exe` — kurulum gerektirmeyen tek dosya
+
+`v1.0.0` gibi bir etiket gönderildiğinde macOS (`.dmg`) ve Linux (`.AppImage`, `.deb`) paketleri de derlenir
+ve GitHub Releases sayfasına eklenir. Paketler kod imzasız olduğundan Windows SmartScreen ilk açılışta
+"Yine de çalıştır" sorabilir.
+
+### Kendiniz derlemek için
+
+```bash
+npm install
+npm run desktop:dev   # geliştirme: anında yenilemeli masaüstü penceresi
+npm run desktop       # derleyip masaüstü penceresinde aç
+npm run dist:win      # Windows kurulum + taşınabilir exe (Windows'ta çalıştırın)
+npm run dist:mac      # macOS .dmg (macOS'ta)
+npm run dist:linux    # Linux AppImage + deb
+```
+
+Paketler `release/` klasörüne yazılır.
+
+## Kurulum ve çalıştırma (web)
 
 Node.js 18+ gerekir.
 
@@ -77,7 +113,9 @@ src/measure.js   Uzunluk, alan, yüzey alanı, hacim, profil
 src/objects.js   Nokta / çizgi / alan nesneleri ve 3B görselleri
 src/profile.js   Profil grafiği
 src/io.js        GeoJSON, CSV, DXF dışa/içe aktarma
-src/main.js      Arayüz, araçlar, olaylar
+src/main.js      Arayüz, araçlar, proje kaydet/aç, olaylar
+electron/        Masaüstü: ana süreç (menü, diyaloglar, proje dosyaları) ve preload köprüsü
+build/icon.png   Uygulama simgesi
 ```
 
 ## Bilinen sınırlar
