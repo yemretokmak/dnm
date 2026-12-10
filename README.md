@@ -18,8 +18,6 @@ dosyalar hiçbir sunucuya yüklenmez.
   - **Özgün çözünürlükte yakınlaştırma**: büyük ortofotolarda ana doku küçültülür; yaklaştıkça görünen
     bölge ortofotonun özgün çözünürlüğünde (GeoTIFF önizleme seviyeleri / pencereli okuma, JPG kırpma)
     yeniden okunur. Durum çubuğu o anki cm/piksel değerini gösterir.
-  - **Dik duvarlarda doğru giydirme**: bina, istinat duvarı, şev gibi ani yükselmelerde doku
-    yukarıdan aşağıya esnetilir (duvar yüzü zemin rengiyle değil üst kenarın rengiyle kaplanır).
 - **Nokta okuma**: tıklanan yerin X, Y, Z değeri (tam çözünürlüklü DEM'den çift doğrusal enterpolasyon).
 - **Çoklu çizgi**: 2B uzunluk, 3B uzunluk, arazi yüzeyi boyunca uzunluk, ΔZ, ortalama/maksimum eğim,
   toplam çıkış/iniş ve **boy kesit (profil) grafiği** (grafik üzerinde gezinince 3B'de konum gösterilir).

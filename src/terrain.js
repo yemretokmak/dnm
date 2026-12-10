@@ -95,7 +95,6 @@ export class Terrain {
         col.set(rgb, k * 3);
       }
     }
-    if (ob) this._wallUVs(uv);
     const idx = [];
     for (let r = 0; r < gh - 1; r++) {
       for (let c = 0; c < gw - 1; c++) {
@@ -168,44 +167,6 @@ export class Terrain {
     );
     this.wire.visible = false;
     this.mesh.add(this.wire);
-  }
-
-  /**
-   * Dik duvar / ani yükselme düzeltmesi: ortofoto tepeden çekildiği için duvarın üst kenarı
-   * (çatı, şev üstü) görüntüde duvarın bulunduğu yerdedir. Duvar üçgenleri alt köşelerin
-   * zemin piksellerini yukarı doğru esnetmesin diye, dik bir yükselmenin dibindeki köşeler
-   * doku koordinatını yükselmenin tepesinden alır: doku yukarıdan aşağıya esner.
-   */
-  _wallUVs(uv) {
-    const dem = this.dem, { gw, gh, z, step } = this.grid;
-    const cell = step * dem.res;
-    const minRise = Math.max(0.3, cell * 1.2); // ~50°'den dik ve en az 30 cm
-    const src = uv.slice();
-    const nb = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
-    let changed = 0;
-    for (let r = 0; r < gh; r++) {
-      for (let c = 0; c < gw; c++) {
-        let k = r * gw + c, cr = r, cc = c;
-        if (z[k] !== z[k]) continue;
-        // En dik yukarı komşuyu, eğim dik olduğu sürece izle (çok basamaklı duvarlar)
-        let top = -1;
-        for (let hop = 0; hop < 6; hop++) {
-          let best = -1, bestRise = 0;
-          for (const [dc, dr] of nb) {
-            const c2 = cc + dc, r2 = cr + dr;
-            if (c2 < 0 || r2 < 0 || c2 >= gw || r2 >= gh) continue;
-            const k2 = r2 * gw + c2, z2 = z[k2];
-            if (z2 !== z2) continue;
-            const rise = (z2 - z[cr * gw + cc]) / (dc && dr ? Math.SQRT2 : 1);
-            if (rise > bestRise) { bestRise = rise; best = k2; }
-          }
-          if (best < 0 || bestRise < minRise) break;
-          top = best; cr = Math.floor(best / gw); cc = best % gw;
-        }
-        if (top >= 0) { uv[k * 2] = src[top * 2]; uv[k * 2 + 1] = src[top * 2 + 1]; changed++; }
-      }
-    }
-    this.wallVertices = changed;
   }
 
   // Ayrıntı dokusunu ayarla: d = { rgba, width, height, bounds } (model koordinatları) veya null
